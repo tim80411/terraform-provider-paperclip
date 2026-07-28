@@ -94,7 +94,10 @@ func (r *agentResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			"desired skills. The adapter config is merged server-side so paperclip-owned keys " +
 			"(skill sync, instruction pointers) survive updates.",
 		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{Computed: true},
+			"id": schema.StringAttribute{
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
 			"company_id": schema.StringAttribute{
 				Required:      true,
 				Description:   "父 company 的 id。agent 不能跨 company 搬動，改這個欄位會整個重建。",

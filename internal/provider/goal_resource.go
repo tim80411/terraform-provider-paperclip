@@ -52,7 +52,10 @@ func (r *goalResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"(owner_agent_id) and optionally nested under another goal (parent_id, self-referential). " +
 			"Removing either reference from config clears it live (explicit null), it does not no-op.",
 		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{Computed: true},
+			"id": schema.StringAttribute{
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
 			"company_id": schema.StringAttribute{
 				Required:      true,
 				Description:   "父 company 的 id。goal 不能跨 company 搬動，改這個欄位會整個重建。",

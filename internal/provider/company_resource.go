@@ -9,6 +9,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/tim80411/terraform-provider-paperclip/internal/client"
@@ -33,7 +35,15 @@ func (r *companyResource) Metadata(_ context.Context, req resource.MetadataReque
 func (r *companyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Attributes: map[string]schema.Attribute{
-			"id":          schema.StringAttribute{Computed: true},
+			// UseStateForUnknown：id 是 server 指派且終生不變。少了它，任何一次 in-place
+			// update 都會讓 id 變成 (known after apply)，而每個子 resource 的 company_id
+			// 都是 RequiresReplace ⇒ 只改 description 就會把整間公司的內容全部 replace。
+			// 2026-07-28 對 live zhiri 實測：改一個字 → 7 to add / 7 to destroy，
+			// 且因 prevent_destroy 報錯而中止（plan 只走到 8/21 個 resource）。
+			"id": schema.StringAttribute{
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
 			"name":        schema.StringAttribute{Required: true},
 			"description": schema.StringAttribute{Optional: true, Computed: true},
 		},

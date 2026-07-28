@@ -82,7 +82,10 @@ func (r *projectResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"clears the lead (explicit null); emptying goal_ids clears all goal links (explicit empty array) — " +
 			"neither no-ops. Changing the workspace recreates the project (workspace is create-time only).",
 		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{Computed: true},
+			"id": schema.StringAttribute{
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
 			"company_id": schema.StringAttribute{
 				Required:      true,
 				Description:   "父 company 的 id。project 不能跨 company 搬動，改這個欄位會整個重建。",
