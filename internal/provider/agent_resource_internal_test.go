@@ -312,3 +312,108 @@ func TestSecretRef_SerializesLiveShape(t *testing.T) {
 		t.Errorf("projectionAllowlistKey = %v (present=%v), want explicit nil", v, ok)
 	}
 }
+
+// ── 明文 env 值（type: plain）─────────────────────────────────────────────────
+// live 探測（2026-07-28，外包收單助理）：adapterConfig.env 的項目不一定是
+// secret_ref —— GDRIVE_PARENT_ID 是 {"type":"plain","value":"..."}。
+// env 是受管 key（Update 走 buildAdapterConfigPatch 整塊取代），所以表達不了
+// 明文值不只是「plan 有假 diff」，而是「apply 一次該變數就消失」。
+
+func TestBuildManagedAdapterConfig_PlainEnvValue(t *testing.T) {
+	envType := types.ObjectType{AttrTypes: envSecretRefAttrTypes}
+	plain, d := types.ObjectValue(envSecretRefAttrTypes, map[string]attr.Value{
+		"secret_id": types.StringNull(),
+		"value":     types.StringValue("1PdQVP3RwYxEcfjuPZrqVxYINChk2mCLW"),
+	})
+	if d.HasError() {
+		t.Fatalf("build env object: %v", d)
+	}
+	envMap, d := types.MapValue(envType, map[string]attr.Value{"GDRIVE_PARENT_ID": plain})
+	if d.HasError() {
+		t.Fatalf("build env map: %v", d)
+	}
+	adapter, d := types.ObjectValue(adapterAttrTypes, map[string]attr.Value{
+		"model":  types.StringValue("gpt-5.6-terra"),
+		"engine": types.StringNull(),
+		"chrome": types.BoolNull(),
+		"env":    envMap,
+	})
+	if d.HasError() {
+		t.Fatalf("build adapter: %v", d)
+	}
+
+	got, diags := buildManagedAdapterConfig(context.Background(), adapter)
+	if diags.HasError() {
+		t.Fatalf("unexpected diags: %v", diags)
+	}
+	env, ok := got["env"].(map[string]any)
+	if !ok {
+		t.Fatalf("env missing or wrong type: %#v", got["env"])
+	}
+	entry, ok := env["GDRIVE_PARENT_ID"].(map[string]any)
+	if !ok {
+		t.Fatalf("GDRIVE_PARENT_ID missing: %#v", env)
+	}
+	if entry["type"] != "plain" {
+		t.Errorf("type = %v, want plain", entry["type"])
+	}
+	if entry["value"] != "1PdQVP3RwYxEcfjuPZrqVxYINChk2mCLW" {
+		t.Errorf("value = %v", entry["value"])
+	}
+	if _, ok := entry["secretId"]; ok {
+		t.Errorf("plain entry must not carry secretId: %v", entry)
+	}
+}
+
+func TestAdapterFromConfig_PlainEnvRoundTrip(t *testing.T) {
+	ac := map[string]any{
+		"model": "gpt-5.6-terra",
+		"env": map[string]any{
+			"GDRIVE_PARENT_ID": map[string]any{"type": "plain", "value": "abc123"},
+			"GH_TOKEN": map[string]any{
+				"type": "secret_ref", "version": "latest", "secretId": "sec-1",
+				"projectionClass": "unclassified", "projectionAllowlistKey": nil,
+			},
+		},
+	}
+
+	obj, diags := adapterFromConfig(ac)
+	if diags.HasError() {
+		t.Fatalf("unexpected diags: %v", diags)
+	}
+	envAttr, ok := obj.Attributes()["env"].(types.Map)
+	if !ok {
+		t.Fatalf("env attr wrong type: %#v", obj.Attributes()["env"])
+	}
+	elems := envAttr.Elements()
+
+	plain := elems["GDRIVE_PARENT_ID"].(types.Object).Attributes()
+	if plain["value"].(types.String).ValueString() != "abc123" {
+		t.Errorf("plain value = %v", plain["value"])
+	}
+	if !plain["secret_id"].(types.String).IsNull() {
+		t.Errorf("plain entry secret_id should be null, got %v", plain["secret_id"])
+	}
+
+	ref := elems["GH_TOKEN"].(types.Object).Attributes()
+	if ref["secret_id"].(types.String).ValueString() != "sec-1" {
+		t.Errorf("secret_id = %v", ref["secret_id"])
+	}
+	if !ref["value"].(types.String).IsNull() {
+		t.Errorf("secret_ref entry value should be null, got %v", ref["value"])
+	}
+}
+
+func TestPlainRef_SerializesLiveShape(t *testing.T) {
+	// live 形狀（收單助理 GDRIVE_PARENT_ID）：只有 type 與 value 兩個欄位。
+	ref := plainRef("abc123")
+	if ref["type"] != "plain" {
+		t.Errorf(`type = %v, want "plain"`, ref["type"])
+	}
+	if ref["value"] != "abc123" {
+		t.Errorf(`value = %v, want "abc123"`, ref["value"])
+	}
+	if len(ref) != 2 {
+		t.Errorf("plain ref should carry exactly {type,value}, got %v", ref)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -21,6 +22,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
@@ -33,9 +35,13 @@ import (
 const defaultAdapterType = "claude_local"
 
 // adapterAttrTypes / envSecretRefAttrTypes describe the nested `adapter` object
-// and the per-env-var secret reference the TF side models minimally as {secret_id}.
+// and the per-env-var injection the TF side models as {secret_id | value}:
+// exactly one is set. live 有兩種形狀 —— secret_ref（多數）與 plain（2026-07-28
+// 探測：外包收單助理的 GDRIVE_PARENT_ID）。env 是受管 key，Update 會整塊取代，
+// 所以表達不了 plain 會讓該變數在第一次 apply 時消失。
 var envSecretRefAttrTypes = map[string]attr.Type{
 	"secret_id": types.StringType,
+	"value":     types.StringType,
 }
 
 var adapterAttrTypes = map[string]attr.Type{
@@ -74,6 +80,7 @@ type adapterModel struct {
 
 type envSecretRefModel struct {
 	SecretID types.String `tfsdk:"secret_id"`
+	Value    types.String `tfsdk:"value"`
 }
 
 func (r *agentResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -131,13 +138,24 @@ func (r *agentResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 					"engine": schema.StringAttribute{Optional: true},
 					"chrome": schema.BoolAttribute{Optional: true, Description: "是否啟用 chrome 工具。"},
 					"env": schema.MapNestedAttribute{
-						Optional:    true,
-						Description: "環境變數注入，key 是環境變數名，value 參照一個 secret。序列化成 live secret_ref 形狀。",
+						Optional: true,
+						Description: "環境變數注入。key 是環境變數名；值是 secret 參照（secret_id）" +
+							"或明文（value），兩者恰好擇一。分別序列化成 live 的 secret_ref / plain 形狀。",
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
 								"secret_id": schema.StringAttribute{
-									Required:    true,
-									Description: "被參照的 paperclip_company_secret.id。",
+									Optional:    true,
+									Description: "被參照的 paperclip_company_secret.id。與 value 互斥。",
+									Validators: []validator.String{
+										stringvalidator.ExactlyOneOf(
+											path.MatchRelative().AtParent().AtName("secret_id"),
+											path.MatchRelative().AtParent().AtName("value"),
+										),
+									},
+								},
+								"value": schema.StringAttribute{
+									Optional:    true,
+									Description: "明文環境變數值（非敏感資料）。與 secret_id 互斥。",
 								},
 							},
 						},
@@ -338,6 +356,16 @@ func secretRef(id string) map[string]any {
 	}
 }
 
+// plainRef renders a TF `{ value }` into the live plain-env shape. live 只帶
+// {type,value} 兩個欄位（2026-07-28 探測：收單助理 GDRIVE_PARENT_ID），多送
+// 欄位會造成 read-back 漂移，所以這裡刻意只給兩個。
+func plainRef(v string) map[string]any {
+	return map[string]any{
+		"type":  "plain",
+		"value": v,
+	}
+}
+
 // buildManagedAdapterConfig turns the nested `adapter` object into the
 // provider-managed subset of adapterConfig ({model,engine,chrome,env}). Only
 // keys the user actually set are included; the rest of the bag is preserved by
@@ -370,6 +398,11 @@ func buildManagedAdapterConfig(ctx context.Context, adapterObj types.Object) (ma
 		}
 		envOut := map[string]any{}
 		for name, ref := range envMap {
+			// schema 的 ExactlyOneOf 保證兩者恰好擇一；這裡以 value 優先判斷。
+			if !ref.Value.IsNull() && !ref.Value.IsUnknown() {
+				envOut[name] = plainRef(ref.Value.ValueString())
+				continue
+			}
 			envOut[name] = secretRef(ref.SecretID.ValueString())
 		}
 		managed["env"] = envOut
@@ -536,10 +569,20 @@ func adapterFromConfig(ac map[string]any) (types.Object, diag.Diagnostics) {
 		envAttrs := map[string]attr.Value{}
 		for name, v := range rawEnv {
 			ref, _ := v.(map[string]any)
-			secretID, _ := ref["secretId"].(string)
-			obj, d := types.ObjectValue(envSecretRefAttrTypes, map[string]attr.Value{
-				"secret_id": types.StringValue(secretID),
-			})
+			// live 有兩種形狀：secret_ref（帶 secretId）與 plain（帶 value）。
+			// 依 type 分流，另一欄留 null —— 讓 config 端的互斥語意能對稱讀回。
+			envAttr := map[string]attr.Value{
+				"secret_id": types.StringNull(),
+				"value":     types.StringNull(),
+			}
+			if ref["type"] == "plain" {
+				s, _ := ref["value"].(string)
+				envAttr["value"] = types.StringValue(s)
+			} else {
+				secretID, _ := ref["secretId"].(string)
+				envAttr["secret_id"] = types.StringValue(secretID)
+			}
+			obj, d := types.ObjectValue(envSecretRefAttrTypes, envAttr)
 			diags.Append(d...)
 			envAttrs[name] = obj
 		}
