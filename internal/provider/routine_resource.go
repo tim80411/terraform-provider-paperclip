@@ -53,8 +53,20 @@ func (r *routineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Required:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
-			"title":       schema.StringAttribute{Required: true},
-			"description": schema.StringAttribute{Optional: true, Computed: true},
+			"title": schema.StringAttribute{Required: true},
+			// UseStateForUnknown：理由同 status，但後果嚴重得多。routine 的 description
+			// 在慣例上是【刻意不宣告】的——bundle 管理的 routine，以及 40+ 行含模板變數的
+			// agent prompt（見 module README 的慣例表、外包 README 的「刻意不納管」）。
+			// 少了這個 plan modifier，只要改該 routine 的 title/assignee 等任何其他欄位，
+			// description 就會在 plan 變成 unknown，而 buildRoutineUpdateInput 的
+			// description 分支沒有 IsUnknown 守衛 ⇒ 送出 "" ⇒ 整份 prompt／bundle 文件被清空。
+			// 2026-07-28 對 live zhiri 實測：只改 reflection_sweep 的 title，
+			// 一份約 4KB 的 bundle 文件（YAML frontmatter + markdown）整份變 UNKNOWN。
+			"description": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
 			"status": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true, // 未設定時 server 預設 active；避免未知值攤成假 diff
@@ -121,7 +133,10 @@ func buildRoutineUpdateInput(plan, state routineResourceModel) client.RoutineUpd
 		v := plan.Title.ValueString()
 		in.Title = &v
 	}
-	if !plan.Description.Equal(state.Description) {
+	// IsUnknown 守衛：與 status 同樣的雙重保險。UseStateForUnknown 已經讓
+	// description 在未宣告時保留 state 值，但若將來有人動了 schema，這道守衛
+	// 能確保「unknown」永遠不會被翻譯成 ""（那會清掉整份 agent prompt）。
+	if !plan.Description.Equal(state.Description) && !plan.Description.IsUnknown() {
 		v := plan.Description.ValueString()
 		in.Description = &v
 	}

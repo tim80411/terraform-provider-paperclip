@@ -44,8 +44,15 @@ func (r *companyResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"name":        schema.StringAttribute{Required: true},
-			"description": schema.StringAttribute{Optional: true, Computed: true},
+			"name": schema.StringAttribute{Required: true},
+			// UseStateForUnknown：同 routine.description 的坑。zhiri 與外包目前都宣告了
+			// description 所以沒暴露，但只要有一間公司省略它，改 name 就會讓 description
+			// 在 plan 變成 unknown ⇒ PATCH 掉 live 的公司描述。
+			"description": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
 		},
 	}
 }
@@ -138,7 +145,9 @@ func buildCompanyUpdateInput(plan, state companyResourceModel) client.CompanyUpd
 		v := plan.Name.ValueString()
 		in.Name = &v
 	}
-	if !plan.Description.Equal(state.Description) && !plan.Description.IsNull() {
+	// IsUnknown 守衛：IsNull 擋不住 unknown——unknown 既非 null 也不等於 state，
+	// 少了這道守衛就會把 ValueString() 的 "" 送出去，清掉 live 的描述。
+	if !plan.Description.Equal(state.Description) && !plan.Description.IsNull() && !plan.Description.IsUnknown() {
 		v := plan.Description.ValueString()
 		in.Description = &v
 	}

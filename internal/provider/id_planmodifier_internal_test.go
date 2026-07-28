@@ -1,32 +1,125 @@
 // internal/provider/id_planmodifier_internal_test.go
 //
-// 迴歸測試：每個 resource 的 "id" 都必須帶 UseStateForUnknown。
+// 迴歸測試：每個 Computed 屬性都必須帶 UseStateForUnknown（除了下面明列的例外）。
 //
-// 為什麼這條值得一支專門的測試 —— 2026-07-28 對 live Zhiri 實測踩到的事故：
-// company / secret / agent / goal / project 的 "id" 當初只寫 Computed: true。
-// Computed 屬性少了 UseStateForUnknown，任何一次 in-place update 都會讓它變成
-// (known after apply)；而 budget / secret / goal / project / agent / routine 的
-// company_id 全都是 RequiresReplace ⇒ 只改 company.description 一個字，
-// terraform 就規劃出 "7 to add, 1 to change, 7 to destroy"，
-// 而且 routine 被 replace 會連帶 trigger、project 連帶 workspace，
-// 真實爆炸範圍是整間公司 21 個 resource。
+// 為什麼這條值得一支專門的測試 —— 2026-07-28 對 live Zhiri 實測踩到兩次：
 //
-// 當時只因為 module 對 company/secret/agent/project 寫死了 prevent_destroy，
-// plan 才以 "Instance cannot be destroyed" 中止 —— prevent_destroy 是絆索，
-// 不是安全網：它把災難變成錯誤，並不能讓 plan 正確。
+//  1. 五個 resource 的 "id" 只寫 Computed: true。Computed 屬性少了
+//     UseStateForUnknown，任何一次 in-place update 都會讓它變成
+//     (known after apply)；而 budget / secret / goal / project / agent /
+//     routine 的 company_id 全是 RequiresReplace ⇒ 只改
+//     company.description 一個字，terraform 就規劃出
+//     "7 to add, 1 to change, 7 to destroy"，真實爆炸範圍是整間公司
+//     21 個 resource（含 adapterType=cursor、建不回來的 Bloom）。
 //
-// 這支測試遍歷 provider 註冊的所有 resource，所以將來新增 resource 時
-// 忘記加 UseStateForUnknown 會在這裡當掉，而不是在某間營運中的公司上。
+//  2. routine.description 同樣缺這個 modifier，後果更糟：該欄位在慣例上是
+//     刻意不宣告的（bundle routine、40+ 行 agent prompt），所以只要改該
+//     routine 的 title，description 就變 unknown，build*UpdateInput 送出
+//     "" ⇒ 整份 prompt 被清空。實測一份約 4KB 的 bundle 文件整份變 UNKNOWN。
+//
+// 兩次都是「validate 與 no-op plan 永遠測不到、只有真的規劃一次變更才會浮現」。
+// 這支測試把那個不變式變成編譯期就跑得到的斷言。
 package provider
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 )
 
+// 明列的例外。加東西進這張表**必須**寫理由 —— 預設答案是「補上
+// UseStateForUnknown」，不是「加進例外表」。
+var computedWithoutUseStateForUnknown = map[string]string{
+	// project 的 inline workspace 三兄弟。2026-07-28 對 live zhiri 實測
+	// （Onboarding 宣告 workspace = null，再改它的 description）：
+	// workspace 維持 known-null，**沒有**變 unknown、沒有觸發 replace，
+	// 所以目前不可利用。
+	//
+	// 之所以不順手補上：workspace 帶 RequiresReplace，補了 usfu 會改變
+	// 「把 workspace 宣告整段移除」的語意 —— 現在是觸發 replace（吵但明顯），
+	// 補了會變成靜默沿用 live 值（安靜但會漂移）。兩者都不理想，
+	// 而既然實測不可利用，就不在沒有需求時動共用 module 的行為。
+	"paperclip_project.workspace":   "實測不會變 unknown；且帶 RequiresReplace，補 usfu 會改變『移除宣告』的語意",
+	"paperclip_project.source_type": "workspace 巢狀物件內的 module 固定值，隨 workspace 一起處理",
+	"paperclip_project.is_primary":  "同上",
+}
+
+func TestComputedAttributesUseStateForUnknown(t *testing.T) {
+	p := &paperclipProvider{}
+	ctx := context.Background()
+
+	for _, newResource := range p.Resources(ctx) {
+		r := newResource()
+
+		var metaResp resource.MetadataResponse
+		r.Metadata(ctx, resource.MetadataRequest{ProviderTypeName: "paperclip"}, &metaResp)
+		typeName := metaResp.TypeName
+
+		var schemaResp resource.SchemaResponse
+		r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+
+		for name, attr := range schemaResp.Schema.Attributes {
+			if !attr.IsComputed() {
+				continue
+			}
+
+			key := fmt.Sprintf("%s.%s", typeName, name)
+			if _, allowed := computedWithoutUseStateForUnknown[key]; allowed {
+				continue
+			}
+
+			if !hasPlanModifier(attr) {
+				t.Errorf("%s：Computed 屬性沒有任何 PlanModifier。\n"+
+					"  必須是 UseStateForUnknown，否則 config 省略它時，任何一次\n"+
+					"  其他欄位的 in-place update 都會讓它在 plan 變成 unknown，\n"+
+					"  build*UpdateInput 便送出 \"\"（或連帶觸發 RequiresReplace）。\n"+
+					"  若確定不可利用，把它加進 computedWithoutUseStateForUnknown 並寫理由。", key)
+			}
+		}
+	}
+}
+
+// hasPlanModifier 對不同型別的 attribute 取 PlanModifiers 長度。
+// framework 沒有共用介面暴露這個，只能逐型別斷言。
+func hasPlanModifier(attr schema.Attribute) bool {
+	switch a := attr.(type) {
+	case schema.StringAttribute:
+		return len(a.PlanModifiers) > 0
+	case schema.BoolAttribute:
+		return len(a.PlanModifiers) > 0
+	case schema.Int64Attribute:
+		return len(a.PlanModifiers) > 0
+	case schema.Float64Attribute:
+		return len(a.PlanModifiers) > 0
+	case schema.NumberAttribute:
+		return len(a.PlanModifiers) > 0
+	case schema.ListAttribute:
+		return len(a.PlanModifiers) > 0
+	case schema.SetAttribute:
+		return len(a.PlanModifiers) > 0
+	case schema.MapAttribute:
+		return len(a.PlanModifiers) > 0
+	case schema.ObjectAttribute:
+		return len(a.PlanModifiers) > 0
+	case schema.SingleNestedAttribute:
+		return len(a.PlanModifiers) > 0
+	case schema.ListNestedAttribute:
+		return len(a.PlanModifiers) > 0
+	case schema.SetNestedAttribute:
+		return len(a.PlanModifiers) > 0
+	case schema.MapNestedAttribute:
+		return len(a.PlanModifiers) > 0
+	default:
+		// 未知型別：保守地當成「沒有」，逼人來這裡補一個 case。
+		return false
+	}
+}
+
+// "id" 是最關鍵的一個（它的 unknown 會連帶 replace 所有子 resource），
+// 所以除了上面的通則，再單獨釘一次：它必須存在、Computed、且有 PlanModifier。
 func TestAllResourceIDsUseStateForUnknown(t *testing.T) {
 	p := &paperclipProvider{}
 	ctx := context.Background()
@@ -46,19 +139,11 @@ func TestAllResourceIDsUseStateForUnknown(t *testing.T) {
 			t.Errorf("%s: 沒有 \"id\" 屬性", name)
 			continue
 		}
-
-		strAttr, ok := attr.(schema.StringAttribute)
-		if !ok {
-			t.Errorf("%s: \"id\" 不是 StringAttribute (%T)", name, attr)
-			continue
-		}
-
-		if !strAttr.Computed {
+		if !attr.IsComputed() {
 			t.Errorf("%s: \"id\" 應該是 Computed", name)
 		}
-
-		if len(strAttr.PlanModifiers) == 0 {
-			t.Errorf("%s: \"id\" 沒有任何 PlanModifier —— 必須有 UseStateForUnknown，"+
+		if !hasPlanModifier(attr) {
+			t.Errorf("%s: \"id\" 沒有 PlanModifier —— 必須有 UseStateForUnknown，"+
 				"否則任何一次 in-place update 都會讓 id 變 unknown，"+
 				"連帶把所有 company_id=RequiresReplace 的子 resource 全部 replace", name)
 		}
