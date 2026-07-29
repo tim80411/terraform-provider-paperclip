@@ -1,8 +1,11 @@
 package provider
 
 import (
+	"context"
+	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -105,46 +108,91 @@ func TestShouldRotateSecret(t *testing.T) {
 	}
 }
 
-func TestValueChangedWithoutVersionBump(t *testing.T) {
-	base := secretResourceModel{
-		ID: types.StringValue("s1"), CompanyID: types.StringValue("co1"),
-		Name: types.StringValue("gh-token"), Key: types.StringValue("gh_token"),
-		Value: types.StringValue("v1"), ValueVersion: types.StringValue("1"),
+// fakePrivate 是 privateStateGetter/Setter 的最小實作，讓 guard 的邏輯可以在
+// 不啟動整個 terraform 的情況下單元測試。
+type fakePrivate struct{ m map[string][]byte }
+
+func newFakePrivate() *fakePrivate { return &fakePrivate{m: map[string][]byte{}} }
+
+func (f *fakePrivate) GetKey(_ context.Context, key string) ([]byte, diag.Diagnostics) {
+	return f.m[key], nil
+}
+
+func (f *fakePrivate) SetKey(_ context.Context, key string, value []byte) diag.Diagnostics {
+	f.m[key] = value
+	return nil
+}
+
+// TestSecretValueChanged 取代舊的 TestValueChangedWithoutVersionBump：
+// value 改成 WriteOnly 之後 plan 與 state 裡都永遠是 null，比不出「值有沒有變」，
+// 改由 private state 存的 sha256 承擔這個訊號。
+func TestSecretValueChanged(t *testing.T) {
+	ctx := context.Background()
+
+	// 沒有任何 private state（import 或舊 state 升級上來）→ known=false，
+	// 呼叫端必須放行而不是報錯，否則每次 import 都動不了。
+	empty := newFakePrivate()
+	var diags diag.Diagnostics
+	changed, known := secretValueChanged(ctx, empty, "v1", &diags)
+	if known || changed || diags.HasError() {
+		t.Errorf("no prior hash: got changed=%v known=%v diags=%v, want false/false/no-error", changed, known, diags)
 	}
 
-	// 只改 value：這正是 guard 要擋的情境——沒有 bump 就不會 rotate，
-	// 但若照舊寫回 state，之後也不會再有任何 diff 讓人發現漏了 rotate。
-	onlyValue := base
-	onlyValue.Value = types.StringValue("v2")
-	if !valueChangedWithoutVersionBump(onlyValue, base) {
-		t.Error("valueChangedWithoutVersionBump = false, want true when only value changed")
+	// 寫入基準之後：同值 → 沒變。
+	p := newFakePrivate()
+	if d := setSecretValueHash(ctx, p, "v1"); d.HasError() {
+		t.Fatalf("setSecretValueHash: %v", d)
+	}
+	changed, known = secretValueChanged(ctx, p, "v1", &diags)
+	if !known || changed {
+		t.Errorf("same value: got changed=%v known=%v, want false/true", changed, known)
 	}
 
-	// 只改 value_version（value 沒變也合法，例如純粹想強制 rotate 同一個值）：正常 rotate，不是 guard 情境。
-	onlyVersion := base
-	onlyVersion.ValueVersion = types.StringValue("2")
-	if valueChangedWithoutVersionBump(onlyVersion, base) {
-		t.Error("valueChangedWithoutVersionBump = true, want false when only value_version changed")
+	// 換值 → 有變（這就是 guard 要抓的情境）。
+	changed, known = secretValueChanged(ctx, p, "v2", &diags)
+	if !known || !changed {
+		t.Errorf("different value: got changed=%v known=%v, want true/true", changed, known)
 	}
 
-	// value 和 value_version 一起改：正常 rotate，不是 guard 情境。
-	both := base
-	both.Value = types.StringValue("v2")
-	both.ValueVersion = types.StringValue("2")
-	if valueChangedWithoutVersionBump(both, base) {
-		t.Error("valueChangedWithoutVersionBump = true, want false when value and value_version both changed")
+	// 壞掉的 private state 當成「沒有基準」，不擋 apply。
+	broken := &fakePrivate{m: map[string][]byte{secretValueHashKey: []byte("not json")}}
+	changed, known = secretValueChanged(ctx, broken, "v1", &diags)
+	if known || changed {
+		t.Errorf("corrupt private state: got changed=%v known=%v, want false/false", changed, known)
 	}
 
-	// 只改 name：跟 value/value_version 無關，不是 guard 情境。
-	onlyName := base
-	onlyName.Name = types.StringValue("gh-token-renamed")
-	if valueChangedWithoutVersionBump(onlyName, base) {
-		t.Error("valueChangedWithoutVersionBump = true, want false when only name changed")
+	// 存進去的必須是雜湊，不能是值本身。
+	raw := string(p.m[secretValueHashKey])
+	if strings.Contains(raw, "v1") || strings.Contains(raw, "v2") {
+		t.Errorf("private state leaks the secret value: %s", raw)
+	}
+	if !strings.Contains(raw, hashSecretValue("v1")) {
+		t.Errorf("private state = %s, want it to contain sha256(v1)", raw)
+	}
+}
+
+// TestSecretValueFromConfig pins AC#4：空字串必須當場報錯，不能送去 rotate。
+func TestSecretValueFromConfig(t *testing.T) {
+	var diags diag.Diagnostics
+	if v, ok := secretValueFromConfig(secretResourceModel{Value: types.StringValue("real")}, &diags); !ok || v != "real" {
+		t.Errorf("valid value: got %q ok=%v", v, ok)
+	}
+	if diags.HasError() {
+		t.Errorf("valid value produced diags: %v", diags)
 	}
 
-	// 什麼都沒變：不是 guard 情境。
-	if valueChangedWithoutVersionBump(base, base) {
-		t.Error("valueChangedWithoutVersionBump = true, want false when nothing changed")
+	for name, m := range map[string]secretResourceModel{
+		"empty string": {Value: types.StringValue("")},
+		"null":         {Value: types.StringNull()},
+		"unknown":      {Value: types.StringUnknown()},
+	} {
+		var d diag.Diagnostics
+		if _, ok := secretValueFromConfig(m, &d); ok {
+			t.Errorf("%s: got ok=true, want refusal", name)
+		}
+		if !d.HasError() {
+			t.Errorf("%s: expected an error diagnostic", name)
+		}
 	}
 }
 

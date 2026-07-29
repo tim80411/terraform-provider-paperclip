@@ -11,6 +11,11 @@ type Secret struct {
 	Name        string `json:"name"`
 	Key         string `json:"key"`
 	ManagedMode string `json:"managedMode"`
+	// LatestVersion 是「這個 secret 被 rotate 過幾次」的唯一可觀測訊號——
+	// value 本身 API 永不回傳（連 hasValue 都沒有）。acceptance 靠它證明 rotate
+	// 真的發生了，而不是只有 state 動了。live 探測（2026-07-29）：
+	// create 之後是 1，每次 POST /rotate +1。
+	LatestVersion int64 `json:"latestVersion"`
 }
 
 type SecretCreateInput struct {

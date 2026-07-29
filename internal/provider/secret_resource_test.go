@@ -63,7 +63,10 @@ resource "paperclip_company_secret" "sec" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("paperclip_company_secret.sec", "name", secretName),
 					resource.TestCheckResourceAttr("paperclip_company_secret.sec", "key", key),
-					resource.TestCheckResourceAttr("paperclip_company_secret.sec", "value", "ghp_initial_value"),
+					// value 是 WriteOnly：state 裡看不到它（2026-07-29 PCOPS-2）。
+					// 「值有沒有真的送到 live」由 TestAccSecretResource_writeOnlyValue
+					// 用 latestVersion + 全 state 掃哨兵來驗。
+					checkSecretValueIsNull("paperclip_company_secret.sec"),
 					resource.TestCheckResourceAttr("paperclip_company_secret.sec", "value_version", "1"),
 					resource.TestCheckResourceAttrSet("paperclip_company_secret.sec", "id"),
 					resource.TestCheckResourceAttrPair("paperclip_company_secret.sec", "company_id", "paperclip_company.s", "id"),
@@ -103,7 +106,7 @@ resource "paperclip_company_secret" "sec" {
 }
 `, companyName, renamed, key),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("paperclip_company_secret.sec", "value", "ghp_rotated_value"),
+					checkSecretValueIsNull("paperclip_company_secret.sec"),
 					resource.TestCheckResourceAttr("paperclip_company_secret.sec", "value_version", "2"),
 				),
 			},
