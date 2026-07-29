@@ -63,7 +63,7 @@ resource "paperclip_company_secret" "sec" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("paperclip_company_secret.sec", "name", secretName),
 					resource.TestCheckResourceAttr("paperclip_company_secret.sec", "key", key),
-					// value 是 WriteOnly：state 裡看不到它（2026-07-29 PCOPS-2）。
+					// value 是 WriteOnly：state 裡看不到它（2026-07-29 ）。
 					// 「值有沒有真的送到 live」由 TestAccSecretResource_writeOnlyValue
 					// 用 latestVersion + 全 state 掃哨兵來驗。
 					checkSecretValueIsNull("paperclip_company_secret.sec"),

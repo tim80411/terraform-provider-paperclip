@@ -314,7 +314,7 @@ func TestSecretRef_SerializesLiveShape(t *testing.T) {
 }
 
 // ── 明文 env 值（type: plain）─────────────────────────────────────────────────
-// live 探測（2026-07-28，外包收單助理）：adapterConfig.env 的項目不一定是
+// live 探測（2026-07-28）：adapterConfig.env 的項目不一定是
 // secret_ref —— GDRIVE_PARENT_ID 是 {"type":"plain","value":"..."}。
 // env 是受管 key（Update 走 buildAdapterConfigPatch 整塊取代），所以表達不了
 // 明文值不只是「plan 有假 diff」，而是「apply 一次該變數就消失」。
@@ -333,10 +333,14 @@ func TestBuildManagedAdapterConfig_PlainEnvValue(t *testing.T) {
 		t.Fatalf("build env map: %v", d)
 	}
 	adapter, d := types.ObjectValue(adapterAttrTypes, map[string]attr.Value{
-		"model":  types.StringValue("gpt-5.6-terra"),
-		"engine": types.StringNull(),
-		"chrome": types.BoolNull(),
-		"env":    envMap,
+		"model":                        types.StringValue("gpt-5.6-terra"),
+		"engine":                       types.StringNull(),
+		"chrome":                       types.BoolNull(),
+		"env":                          envMap,
+		"dangerously_skip_permissions": types.BoolNull(),
+		"grace_sec":                    types.Int64Null(),
+		"max_turns_per_run":            types.Int64Null(),
+		"timeout_sec":                  types.Int64Null(),
 	})
 	if d.HasError() {
 		t.Fatalf("build adapter: %v", d)

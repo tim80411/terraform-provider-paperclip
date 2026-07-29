@@ -20,6 +20,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -30,14 +32,14 @@ import (
 )
 
 // defaultAdapterType is what an agent gets when `adapter_type` is not declared.
-// live 探測：Zhiri 的 CEO + engineers 都是 "claude_local"，但 Bloom 是 "cursor"
+// live 探測：同一間公司裡 CEO + engineers 是 "claude_local"，另一個 agent 是 "cursor"
 // —— 所以它不能永遠寫死，只能當「沒宣告時的預設」（見 adapter_type 屬性）。
 const defaultAdapterType = "claude_local"
 
 // adapterAttrTypes / envSecretRefAttrTypes describe the nested `adapter` object
 // and the per-env-var injection the TF side models as {secret_id | value}:
 // exactly one is set. live 有兩種形狀 —— secret_ref（多數）與 plain（2026-07-28
-// 探測：外包收單助理的 GDRIVE_PARENT_ID）。env 是受管 key，Update 會整塊取代，
+// 探測：某個 agent 的 GDRIVE_PARENT_ID）。env 是受管 key，Update 會整塊取代，
 // 所以表達不了 plain 會讓該變數在第一次 apply 時消失。
 var envSecretRefAttrTypes = map[string]attr.Type{
 	"secret_id": types.StringType,
@@ -49,6 +51,14 @@ var adapterAttrTypes = map[string]attr.Type{
 	"engine": types.StringType,
 	"chrome": types.BoolType,
 	"env":    types.MapType{ElemType: types.ObjectType{AttrTypes: envSecretRefAttrTypes}},
+
+	// runtime 旗標。實測只有部分 agent 帶這幾個 key，
+	// 先前完全不受管 ⇒ 從零重建會全部掉光，而 plan 也看不出來（不在管理表面上就
+	// 不會被比較）。是靠「逐一 GET 比 adapterConfig」才抓到的。
+	"dangerously_skip_permissions": types.BoolType,
+	"grace_sec":                    types.Int64Type,
+	"max_turns_per_run":            types.Int64Type,
+	"timeout_sec":                  types.Int64Type,
 }
 
 // instructionsAttrTypes describes the nested `instructions` object: the agent's
@@ -57,6 +67,39 @@ var adapterAttrTypes = map[string]attr.Type{
 var instructionsAttrTypes = map[string]attr.Type{
 	"entry_file": types.StringType,
 	"files":      types.MapType{ElemType: types.StringType},
+}
+
+// permissionsAttrTypes：只映射 provider 管的兩個布林。live 的 permissions 物件還有
+// builtInMutationPolicy / authorizationPolicy / trustPreset，那些走 PATCH 的 partial
+// 語意原樣保留，不進 schema。
+var permissionsAttrTypes = map[string]attr.Type{
+	"can_create_agents": types.BoolType,
+	"can_create_skills": types.BoolType,
+}
+
+// heartbeatAttrTypes —— runtimeConfig.heartbeat。實測多數 agent 只帶
+// enabled + maxConcurrentRuns，被調整過的才有完整六個 key。
+var heartbeatAttrTypes = map[string]attr.Type{
+	"enabled":                            types.BoolType,
+	"cooldown_sec":                       types.Int64Type,
+	"interval_sec":                       types.Int64Type,
+	"max_concurrent_runs":                types.Int64Type,
+	"skip_timer_when_no_actionable_work": types.BoolType,
+	"wake_on_demand":                     types.BoolType,
+}
+
+type heartbeatModel struct {
+	Enabled                       types.Bool  `tfsdk:"enabled"`
+	CooldownSec                   types.Int64 `tfsdk:"cooldown_sec"`
+	IntervalSec                   types.Int64 `tfsdk:"interval_sec"`
+	MaxConcurrentRuns             types.Int64 `tfsdk:"max_concurrent_runs"`
+	SkipTimerWhenNoActionableWork types.Bool  `tfsdk:"skip_timer_when_no_actionable_work"`
+	WakeOnDemand                  types.Bool  `tfsdk:"wake_on_demand"`
+}
+
+type permissionsModel struct {
+	CanCreateAgents types.Bool `tfsdk:"can_create_agents"`
+	CanCreateSkills types.Bool `tfsdk:"can_create_skills"`
 }
 
 type agentResource struct {
@@ -77,6 +120,9 @@ type agentResourceModel struct {
 	DesiredSkills types.List   `tfsdk:"desired_skills"`
 	AdapterType   types.String `tfsdk:"adapter_type"`
 	Adapter       types.Object `tfsdk:"adapter"`
+	Permissions   types.Object `tfsdk:"permissions"`
+	Paused        types.Bool   `tfsdk:"paused"`
+	Heartbeat     types.Object `tfsdk:"heartbeat"`
 	Instructions  types.Object `tfsdk:"instructions"`
 }
 
@@ -92,6 +138,11 @@ type adapterModel struct {
 	Engine types.String `tfsdk:"engine"`
 	Chrome types.Bool   `tfsdk:"chrome"`
 	Env    types.Map    `tfsdk:"env"`
+
+	DangerouslySkipPermissions types.Bool  `tfsdk:"dangerously_skip_permissions"`
+	GraceSec                   types.Int64 `tfsdk:"grace_sec"`
+	MaxTurnsPerRun             types.Int64 `tfsdk:"max_turns_per_run"`
+	TimeoutSec                 types.Int64 `tfsdk:"timeout_sec"`
 }
 
 type envSecretRefModel struct {
@@ -182,6 +233,67 @@ func (r *agentResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 					},
 				},
 			},
+			// 重建覆蓋率補強：從零重建後剩下的兩個差異。
+			//
+			// permissions —— 實測逐 agent 不同（有的兩個旗標都開、有的只開
+			// canCreateSkills、有的全關）。不管它 ⇒ 重建全部拿 server 預設，
+			// 而預設會隨 paperclip 改版而變：實測有 agent 重建後拿到
+			// canCreateSkills=true，比原本多一項權限。**寧可少給也不要靜默多給。**
+			//
+			// 寫入路徑是獨立端點 PATCH /api/agents/{id}/permissions（`PATCH /api/agents/{id}`
+			// 的 body schema 根本沒有 permissions），create 則是 POST body 直接吃。
+			"permissions": schema.SingleNestedAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "agent 的權限旗標。不宣告 = 沿用 live（built-in 的 builtInMutationPolicy 等未映射欄位一律保留）。",
+				PlanModifiers: []planmodifier.Object{objectplanmodifier.UseStateForUnknown()},
+				Attributes: map[string]schema.Attribute{
+					"can_create_agents": schema.BoolAttribute{Optional: true, Computed: true},
+					"can_create_skills": schema.BoolAttribute{Optional: true, Computed: true},
+				},
+			},
+
+			// paused —— 讀寫都**不走 status**：status 是 runtime 值（idle/running/error
+			// 都會出現），拿它當宣告式欄位會與執行狀態打架。權威來源是 `pausedAt`，
+			// 寫入走 POST /pause｜/resume。
+			//
+			// 為什麼需要它：built-in agent（Reflection Coach、Summarizer）**建立時預設是
+			// paused**（"disabled until explicitly configured"）。live 的 Reflection Coach
+			// 早就被 resume 過，重建卻會停在 paused ⇒ 反思迴圈不會跑。
+			//
+			// ⚠️ 宣告它就等於「repo 說了算」：若哪天 agent 因額度或故障被自動暫停，
+			// 下一次 apply 會把它推回 active。不想要這個語意就別宣告（Optional+Computed，
+			// 不宣告完全不碰）。
+			"paused": schema.BoolAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "是否暫停。來源是 pausedAt（不是 status）；寫入走 POST /api/agents/{id}/pause｜resume。",
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+			},
+
+			// heartbeat —— runtimeConfig.heartbeat。
+			// openapi 只列 runtimeConfig.modelProfiles，看起來像是不能寫；
+			// 實測 PATCH 整包 heartbeat 回 200 且值有進去，
+			// **所以 openapi 是錯的**。實測有 agent 被調成 intervalSec=300（預設 3600），
+			// 不管它 ⇒ 重建拿到預設，將來一啟用 heartbeat 行為就不一樣。
+			//
+			// 寫入是**整包取代**（實測送 {heartbeat:…} 會讓 modelProfiles 消失），
+			// 所以 Update 先 GET 現況、只換掉 heartbeat 那一格再送。
+			"heartbeat": schema.SingleNestedAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "runtimeConfig.heartbeat 排程參數。不宣告 = 沿用 live。",
+				PlanModifiers: []planmodifier.Object{objectplanmodifier.UseStateForUnknown()},
+				Attributes: map[string]schema.Attribute{
+					"enabled":                            schema.BoolAttribute{Optional: true, Computed: true},
+					"cooldown_sec":                       schema.Int64Attribute{Optional: true, Computed: true},
+					"interval_sec":                       schema.Int64Attribute{Optional: true, Computed: true},
+					"max_concurrent_runs":                schema.Int64Attribute{Optional: true, Computed: true},
+					"skip_timer_when_no_actionable_work": schema.BoolAttribute{Optional: true, Computed: true},
+					"wake_on_demand":                     schema.BoolAttribute{Optional: true, Computed: true},
+				},
+			},
+
 			"adapter": schema.SingleNestedAttribute{
 				Optional:    true,
 				Description: "adapter 設定。只有這裡列出的 key 由 provider 管理；paperclip 自己維護的 key（skill 同步、指令檔路徑等）在 Update 時會被保留。",
@@ -189,6 +301,27 @@ func (r *agentResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 					"model":  schema.StringAttribute{Required: true, Description: `模型 id，例如 "claude-opus-4-8"。`},
 					"engine": schema.StringAttribute{Optional: true},
 					"chrome": schema.BoolAttribute{Optional: true, Description: "是否啟用 chrome 工具。"},
+
+					// runtime 旗標。全部 Optional 而非 Optional+Computed：
+					// live 上大多數 agent 根本沒有這幾個 key，Computed 會讓「沒有」與
+					// 「有但未宣告」糊在一起。要就明寫，不寫就是不管（Update 的
+					// buildAdapterConfigPatch 會把「曾宣告後刪掉」正確地清除）。
+					"dangerously_skip_permissions": schema.BoolAttribute{
+						Optional:    true,
+						Description: "跳過工具權限確認。⚠️ 提高權限旗標——宣告它等於把這個決定寫進 repo。",
+					},
+					"grace_sec": schema.Int64Attribute{
+						Optional:    true,
+						Description: "run 結束前的寬限秒數。",
+					},
+					"max_turns_per_run": schema.Int64Attribute{
+						Optional:    true,
+						Description: "單次 run 的最大回合數。",
+					},
+					"timeout_sec": schema.Int64Attribute{
+						Optional:    true,
+						Description: "單次 run 逾時秒數，0 = 不限。",
+					},
 					"env": schema.MapNestedAttribute{
 						Optional: true,
 						Description: "環境變數注入。key 是環境變數名；值是 secret 參照（secret_id）" +
@@ -277,10 +410,34 @@ func (r *agentResource) Create(ctx context.Context, req resource.CreateRequest, 
 		in.ReportsTo = &v
 	}
 
+	perms, diags := permissionsToAPI(ctx, plan.Permissions)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	in.Permissions = perms
+
+	// create 沒有既有 runtimeConfig 可保留，所以 current 傳 nil。
+	rc, diags := heartbeatToRuntimeConfig(ctx, plan.Heartbeat, nil)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	in.RuntimeConfig = rc
+
 	got, err := r.client.CreateAgent(ctx, plan.CompanyID.ValueString(), in)
 	if err != nil {
 		resp.Diagnostics.AddError("Create agent failed", err.Error())
 		return
+	}
+
+	// pause 沒有 create-time 欄位，只能事後補一次。新建的 agent 一律是 active，
+	// 所以只有「宣告 paused = true」需要動作。
+	if plan.Paused.ValueBool() && !plan.Paused.IsUnknown() {
+		if err := r.client.PauseAgent(ctx, got.ID); err != nil {
+			resp.Diagnostics.AddError("Pause agent failed", err.Error())
+			return
+		}
 	}
 
 	// desired_skills 一律走 skills/sync（Create 與 Update 統一路徑）。
@@ -304,7 +461,34 @@ func (r *agentResource) Create(ctx context.Context, req resource.CreateRequest, 
 	}
 	state.Instructions = instr
 
+	// permissions／paused 是 Optional+Computed：config 沒宣告時 plan 是 unknown，
+	// 直接寫進 state 會在 apply 後炸 "value is unknown"。一定要讀回。
+	// 讀 live 而不是信任 plan 還有第二個好處：server 若沒吃下我們送的 permissions，
+	// 會在這裡變成「apply 後與 config 不一致」的明確錯誤，而不是靜默漂移。
+	if diags := r.readBackComputedFlags(ctx, got.ID, &state); diags.HasError() {
+		resp.Diagnostics.Append(diags...)
+		return
+	}
+
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
+}
+
+// readBackComputedFlags 把 permissions／paused 從 live 讀回填進 state。
+func (r *agentResource) readBackComputedFlags(ctx context.Context, id string, m *agentResourceModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	fresh, err := r.client.GetAgent(ctx, id)
+	if err != nil {
+		diags.AddError("Read agent back failed (permissions/paused)", err.Error())
+		return diags
+	}
+	permObj, d := permissionsFromAPI(fresh.Permissions)
+	diags.Append(d...)
+	m.Permissions = permObj
+	m.Paused = types.BoolValue(fresh.PausedAt != nil && *fresh.PausedAt != "")
+	hbObj, d := heartbeatFromRuntimeConfig(fresh.RuntimeConfig)
+	diags.Append(d...)
+	m.Heartbeat = hbObj
+	return diags
 }
 
 func (r *agentResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -330,7 +514,7 @@ func (r *agentResource) Read(ctx context.Context, req resource.ReadRequest, resp
 
 	// instructions 只在「已納管」時才讀回。state 是 null 代表沒宣告這個區塊 ——
 	// 那就整塊跳過：既省掉 1+N 次 API 呼叫，也保證既有的 21 個 resource
-	// 不會因為補了這個 schema 就冒出假 diff（PCOPS-1 AC#8）。
+	// 不會因為補了這個 schema 就冒出假 diff。
 	if !state.Instructions.IsNull() {
 		instr, d := r.readInstructions(ctx, got.ID)
 		resp.Diagnostics.Append(d...)
@@ -390,6 +574,55 @@ func (r *agentResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		}
 	}
 
+	// permissions 走**獨立端點**（PATCH /api/agents/{id} 沒有這個欄位，送了也是白送）。
+	if !plan.Permissions.Equal(state.Permissions) && !plan.Permissions.IsUnknown() {
+		perms, diags := permissionsToAPI(ctx, plan.Permissions)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if perms != nil {
+			if err := r.client.UpdateAgentPermissions(ctx, state.ID.ValueString(), *perms); err != nil {
+				resp.Diagnostics.AddError("Update agent permissions failed", err.Error())
+				return
+			}
+		}
+	}
+
+	// heartbeat：PATCH runtimeConfig 是**整包取代**，所以先 GET 現況再只換 heartbeat。
+	if !plan.Heartbeat.Equal(state.Heartbeat) && !plan.Heartbeat.IsUnknown() {
+		cur, err := r.client.GetAgent(ctx, state.ID.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError("Update agent failed (reading current runtimeConfig)", err.Error())
+			return
+		}
+		rc, diags := heartbeatToRuntimeConfig(ctx, plan.Heartbeat, cur.RuntimeConfig)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if rc != nil {
+			if _, err := r.client.UpdateAgent(ctx, state.ID.ValueString(), client.AgentUpdateInput{RuntimeConfig: rc}); err != nil {
+				resp.Diagnostics.AddError("Update agent runtimeConfig failed", err.Error())
+				return
+			}
+		}
+	}
+
+	// paused：pause／resume 兩支端點，不是 PATCH status。
+	if !plan.Paused.Equal(state.Paused) && !plan.Paused.IsUnknown() {
+		var err error
+		if plan.Paused.ValueBool() {
+			err = r.client.PauseAgent(ctx, state.ID.ValueString())
+		} else {
+			err = r.client.ResumeAgent(ctx, state.ID.ValueString())
+		}
+		if err != nil {
+			resp.Diagnostics.AddError("Pause/resume agent failed", err.Error())
+			return
+		}
+	}
+
 	// state = plan + 既有 id（沿用骨架：信任 plan，避免 apply 後不一致）。
 	newState := plan
 	newState.ID = state.ID
@@ -405,6 +638,11 @@ func (r *agentResource) Update(ctx context.Context, req resource.UpdateRequest, 
 			return
 		}
 		newState.Instructions = instr
+	}
+
+	if diags := r.readBackComputedFlags(ctx, state.ID.ValueString(), &newState); diags.HasError() {
+		resp.Diagnostics.Append(diags...)
+		return
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, newState)...)
@@ -491,6 +729,18 @@ func buildManagedAdapterConfig(ctx context.Context, adapterObj types.Object) (ma
 	}
 	if !am.Chrome.IsNull() {
 		managed["chrome"] = am.Chrome.ValueBool()
+	}
+	if !am.DangerouslySkipPermissions.IsNull() {
+		managed["dangerouslySkipPermissions"] = am.DangerouslySkipPermissions.ValueBool()
+	}
+	if !am.GraceSec.IsNull() {
+		managed["graceSec"] = am.GraceSec.ValueInt64()
+	}
+	if !am.MaxTurnsPerRun.IsNull() {
+		managed["maxTurnsPerRun"] = am.MaxTurnsPerRun.ValueInt64()
+	}
+	if !am.TimeoutSec.IsNull() {
+		managed["timeoutSec"] = am.TimeoutSec.ValueInt64()
 	}
 	if !am.Env.IsNull() && !am.Env.IsUnknown() {
 		var envMap map[string]envSecretRefModel
@@ -804,6 +1054,15 @@ func agentFromAPI(ctx context.Context, got *client.Agent, base agentResourceMode
 	diags.Append(d...)
 	m.DesiredSkills = desired
 
+	permObj, d := permissionsFromAPI(got.Permissions)
+	diags.Append(d...)
+	m.Permissions = permObj
+	m.Paused = types.BoolValue(got.PausedAt != nil && *got.PausedAt != "")
+
+	hbObj, d := heartbeatFromRuntimeConfig(got.RuntimeConfig)
+	diags.Append(d...)
+	m.Heartbeat = hbObj
+
 	return m, diags
 }
 
@@ -813,6 +1072,172 @@ func optionalString(s string) types.String {
 		return types.StringNull()
 	}
 	return types.StringValue(s)
+}
+
+// heartbeatFromRuntimeConfig：live 的 runtimeConfig.heartbeat → tf 物件。
+func heartbeatFromRuntimeConfig(rc map[string]any) (types.Object, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	hb, ok := rc["heartbeat"].(map[string]any)
+	if !ok || len(hb) == 0 {
+		return types.ObjectNull(heartbeatAttrTypes), diags
+	}
+	attrs := map[string]attr.Value{
+		"enabled":                            types.BoolNull(),
+		"cooldown_sec":                       types.Int64Null(),
+		"interval_sec":                       types.Int64Null(),
+		"max_concurrent_runs":                types.Int64Null(),
+		"skip_timer_when_no_actionable_work": types.BoolNull(),
+		"wake_on_demand":                     types.BoolNull(),
+	}
+	if v, ok := hb["enabled"].(bool); ok {
+		attrs["enabled"] = types.BoolValue(v)
+	}
+	if v, ok := hb["skipTimerWhenNoActionableWork"].(bool); ok {
+		attrs["skip_timer_when_no_actionable_work"] = types.BoolValue(v)
+	}
+	if v, ok := hb["wakeOnDemand"].(bool); ok {
+		attrs["wake_on_demand"] = types.BoolValue(v)
+	}
+	for key, attrName := range map[string]string{
+		"cooldownSec": "cooldown_sec", "intervalSec": "interval_sec",
+		"maxConcurrentRuns": "max_concurrent_runs",
+	} {
+		if n, ok := adapterConfigInt(hb[key]); ok {
+			attrs[attrName] = types.Int64Value(n)
+		}
+	}
+	obj, d := types.ObjectValue(heartbeatAttrTypes, attrs)
+	diags.Append(d...)
+	return obj, diags
+}
+
+// heartbeatToRuntimeConfig：tf 物件 → 疊在 current 之上的完整 runtimeConfig。
+// **必須帶 current**：PATCH 是整包取代，不先讀回來就會把 modelProfiles 洗掉。
+func heartbeatToRuntimeConfig(ctx context.Context, obj types.Object, current map[string]any) (map[string]any, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if obj.IsNull() || obj.IsUnknown() {
+		return nil, diags
+	}
+	var hm heartbeatModel
+	diags.Append(obj.As(ctx, &hm, basetypes.ObjectAsOptions{})...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	out := make(map[string]any, len(current)+1)
+	for k, v := range current {
+		out[k] = v
+	}
+	// ⚠️ server 的 GET 回應**不是**合法的 PATCH 輸入。實測（2026-07-29）：新建 agent
+	// 的 runtimeConfig 帶 modelProfiles.cheap = {enabled:false}，但把它原樣送回去會 400
+	//   invalid_type … path: ["runtimeConfig","modelProfiles","cheap","adapterConfig"] Required
+	// 也就是 cheap 這個 profile 在寫入 schema 上必填 adapterConfig，讀出來卻沒有。
+	// 因為 PATCH 是整包取代、不送就等於刪掉，我們只能把「server 自己吐出來、
+	// 但自己又不收」的那一格拿掉。副作用是那個空的 cheap profile 會消失——
+	// 而 live 的 agent 本來就沒有它（建得早），所以反而更貼近 live。
+	if mp, ok := out["modelProfiles"].(map[string]any); ok {
+		clean := map[string]any{}
+		for name, raw := range mp {
+			prof, isObj := raw.(map[string]any)
+			if isObj {
+				if _, hasAdapter := prof["adapterConfig"]; !hasAdapter {
+					continue // 送回去會被 schema 拒絕
+				}
+			}
+			clean[name] = raw
+		}
+		if len(clean) == 0 {
+			delete(out, "modelProfiles")
+		} else {
+			out["modelProfiles"] = clean
+		}
+	}
+	hb := map[string]any{}
+	if !hm.Enabled.IsNull() && !hm.Enabled.IsUnknown() {
+		hb["enabled"] = hm.Enabled.ValueBool()
+	}
+	if !hm.CooldownSec.IsNull() && !hm.CooldownSec.IsUnknown() {
+		hb["cooldownSec"] = hm.CooldownSec.ValueInt64()
+	}
+	if !hm.IntervalSec.IsNull() && !hm.IntervalSec.IsUnknown() {
+		hb["intervalSec"] = hm.IntervalSec.ValueInt64()
+	}
+	if !hm.MaxConcurrentRuns.IsNull() && !hm.MaxConcurrentRuns.IsUnknown() {
+		hb["maxConcurrentRuns"] = hm.MaxConcurrentRuns.ValueInt64()
+	}
+	if !hm.SkipTimerWhenNoActionableWork.IsNull() && !hm.SkipTimerWhenNoActionableWork.IsUnknown() {
+		hb["skipTimerWhenNoActionableWork"] = hm.SkipTimerWhenNoActionableWork.ValueBool()
+	}
+	if !hm.WakeOnDemand.IsNull() && !hm.WakeOnDemand.IsUnknown() {
+		hb["wakeOnDemand"] = hm.WakeOnDemand.ValueBool()
+	}
+	if len(hb) == 0 {
+		return nil, diags
+	}
+	out["heartbeat"] = hb
+	return out, diags
+}
+
+// permissionsFromAPI：live 的 permissions → tf 物件。API 沒回這個 key 就是 null 物件
+// （等同「config 沒宣告」），不要偽造成 false —— false 是一個明確的權限決定。
+func permissionsFromAPI(p *client.AgentPermissions) (types.Object, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if p == nil || (p.CanCreateAgents == nil && p.CanCreateSkills == nil) {
+		return types.ObjectNull(permissionsAttrTypes), diags
+	}
+	attrs := map[string]attr.Value{
+		"can_create_agents": types.BoolNull(),
+		"can_create_skills": types.BoolNull(),
+	}
+	if p.CanCreateAgents != nil {
+		attrs["can_create_agents"] = types.BoolValue(*p.CanCreateAgents)
+	}
+	if p.CanCreateSkills != nil {
+		attrs["can_create_skills"] = types.BoolValue(*p.CanCreateSkills)
+	}
+	obj, d := types.ObjectValue(permissionsAttrTypes, attrs)
+	diags.Append(d...)
+	return obj, diags
+}
+
+// permissionsToAPI：tf 物件 → API payload。null/unknown → nil（不送，保留 live）。
+func permissionsToAPI(ctx context.Context, obj types.Object) (*client.AgentPermissions, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if obj.IsNull() || obj.IsUnknown() {
+		return nil, diags
+	}
+	var pm permissionsModel
+	diags.Append(obj.As(ctx, &pm, basetypes.ObjectAsOptions{})...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	out := &client.AgentPermissions{}
+	if !pm.CanCreateAgents.IsNull() && !pm.CanCreateAgents.IsUnknown() {
+		b := pm.CanCreateAgents.ValueBool()
+		out.CanCreateAgents = &b
+	}
+	if !pm.CanCreateSkills.IsNull() && !pm.CanCreateSkills.IsUnknown() {
+		b := pm.CanCreateSkills.ValueBool()
+		out.CanCreateSkills = &b
+	}
+	if out.CanCreateAgents == nil && out.CanCreateSkills == nil {
+		return nil, diags
+	}
+	return out, diags
+}
+
+// adapterConfigInt 讀 adapterConfig 裡的整數欄位。adapterConfig 是
+// map[string]any（來自 encoding/json），所以 JSON 數字一律是 float64——
+// 直接 `.(int)` 永遠 false，會讓 graceSec 之類的欄位靜靜讀不回來。
+func adapterConfigInt(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	}
+	return 0, false
 }
 
 // adapterFromConfig rebuilds the nested `adapter` object from adapterConfig,
@@ -828,15 +1253,36 @@ func adapterFromConfig(ac map[string]any) (types.Object, diag.Diagnostics) {
 	engine, hasEngine := ac["engine"].(string)
 	chrome, hasChrome := ac["chrome"].(bool)
 	rawEnv, hasEnv := ac["env"].(map[string]any)
-	if !hasModel && !hasEngine && !hasChrome && !hasEnv {
+	skipPerms, hasSkipPerms := ac["dangerouslySkipPermissions"].(bool)
+	graceSec, hasGraceSec := adapterConfigInt(ac["graceSec"])
+	maxTurns, hasMaxTurns := adapterConfigInt(ac["maxTurnsPerRun"])
+	timeoutSec, hasTimeoutSec := adapterConfigInt(ac["timeoutSec"])
+	if !hasModel && !hasEngine && !hasChrome && !hasEnv &&
+		!hasSkipPerms && !hasGraceSec && !hasMaxTurns && !hasTimeoutSec {
 		return nullObj, diags
 	}
 
 	attrs := map[string]attr.Value{
-		"model":  types.StringNull(),
-		"engine": types.StringNull(),
-		"chrome": types.BoolNull(),
-		"env":    types.MapNull(types.ObjectType{AttrTypes: envSecretRefAttrTypes}),
+		"model":                        types.StringNull(),
+		"engine":                       types.StringNull(),
+		"chrome":                       types.BoolNull(),
+		"env":                          types.MapNull(types.ObjectType{AttrTypes: envSecretRefAttrTypes}),
+		"dangerously_skip_permissions": types.BoolNull(),
+		"grace_sec":                    types.Int64Null(),
+		"max_turns_per_run":            types.Int64Null(),
+		"timeout_sec":                  types.Int64Null(),
+	}
+	if hasSkipPerms {
+		attrs["dangerously_skip_permissions"] = types.BoolValue(skipPerms)
+	}
+	if hasGraceSec {
+		attrs["grace_sec"] = types.Int64Value(graceSec)
+	}
+	if hasMaxTurns {
+		attrs["max_turns_per_run"] = types.Int64Value(maxTurns)
+	}
+	if hasTimeoutSec {
+		attrs["timeout_sec"] = types.Int64Value(timeoutSec)
 	}
 	if hasModel {
 		attrs["model"] = types.StringValue(model)

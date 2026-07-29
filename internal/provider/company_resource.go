@@ -60,14 +60,14 @@ func (r *companyResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			// UseStateForUnknown：id 是 server 指派且終生不變。少了它，任何一次 in-place
 			// update 都會讓 id 變成 (known after apply)，而每個子 resource 的 company_id
 			// 都是 RequiresReplace ⇒ 只改 description 就會把整間公司的內容全部 replace。
-			// 2026-07-28 對 live zhiri 實測：改一個字 → 7 to add / 7 to destroy，
+			// 2026-07-28 對真實實例實測：改一個字 → 7 to add / 7 to destroy，
 			// 且因 prevent_destroy 報錯而中止（plan 只走到 8/21 個 resource）。
 			"id": schema.StringAttribute{
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{Required: true},
-			// UseStateForUnknown：同 routine.description 的坑。zhiri 與外包目前都宣告了
+			// UseStateForUnknown：同 routine.description 的坑。實測的公司目前都宣告了
 			// description 所以沒暴露，但只要有一間公司省略它，改 name 就會讓 description
 			// 在 plan 變成 unknown ⇒ PATCH 掉 live 的公司描述。
 			"description": schema.StringAttribute{
@@ -96,7 +96,7 @@ func (r *companyResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"default_responsible_user_id": schema.StringAttribute{
 				Optional:      true,
 				Computed:      true,
-				Description:   "預設負責人的 user id。live 探測：Zhiri 與外包都指向同一個 board user。",
+				Description:   "預設負責人的 user id。live 探測：同一實例的多間公司會指向同一個 board user。",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"status": schema.StringAttribute{

@@ -2,7 +2,7 @@
 //
 // 迴歸測試：每個 Computed 屬性都必須帶 UseStateForUnknown（除了下面明列的例外）。
 //
-// 為什麼這條值得一支專門的測試 —— 2026-07-28 對 live Zhiri 實測踩到兩次：
+// 為什麼這條值得一支專門的測試 —— 2026-07-28 對真實實例實測踩到兩次：
 //
 //  1. 五個 resource 的 "id" 只寫 Computed: true。Computed 屬性少了
 //     UseStateForUnknown，任何一次 in-place update 都會讓它變成
@@ -10,7 +10,7 @@
 //     routine 的 company_id 全是 RequiresReplace ⇒ 只改
 //     company.description 一個字，terraform 就規劃出
 //     "7 to add, 1 to change, 7 to destroy"，真實爆炸範圍是整間公司
-//     21 個 resource（含 adapterType=cursor、建不回來的 Bloom）。
+//     整組 resource（含 adapterType=cursor、Create 建不回來的那個 agent）。
 //
 //  2. routine.description 同樣缺這個 modifier，後果更糟：該欄位在慣例上是
 //     刻意不宣告的（bundle routine、40+ 行 agent prompt），所以只要改該
@@ -33,7 +33,7 @@ import (
 // 明列的例外。加東西進這張表**必須**寫理由 —— 預設答案是「補上
 // UseStateForUnknown」，不是「加進例外表」。
 var computedWithoutUseStateForUnknown = map[string]string{
-	// project 的 inline workspace 三兄弟。2026-07-28 對 live zhiri 實測
+	// project 的 inline workspace 三兄弟。2026-07-28 對真實實例實測
 	// （Onboarding 宣告 workspace = null，再改它的 description）：
 	// workspace 維持 known-null，**沒有**變 unknown、沒有觸發 replace，
 	// 所以目前不可利用。

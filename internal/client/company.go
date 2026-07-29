@@ -5,10 +5,10 @@ import "context"
 // Company mirrors GET /api/companies/{companyId}.
 //
 // 可為 null 的欄位用 *string 承接，才分得出「null」與「空字串」——
-// live 探測（2026-07-29 Zhiri）：brandColor / logoAssetId / feedbackDataSharing*
+// live 探測（2026-07-29）：brandColor / logoAssetId / feedbackDataSharing*
 // 三個 consent 欄位在沒設定時都是 JSON null，不是 ""。
 //
-// issuePrefix 刻意不在此：POST 與 PATCH 都不接受它，server 自產（Zhiri = "ZHI"）。
+// issuePrefix 刻意不在此：POST 與 PATCH 都不接受它，server 自產（取公司名前三字母大寫）。
 // 這是真限制，不是 provider 漏抓——重建出來的公司拿不到原本的 prefix。
 type Company struct {
 	ID          string `json:"id"`

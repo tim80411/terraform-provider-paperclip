@@ -26,6 +26,33 @@ type Agent struct {
 	AdapterType   string         `json:"adapterType,omitempty"`
 	Status        string         `json:"status,omitempty"`
 	AdapterConfig map[string]any `json:"adapterConfig,omitempty"`
+
+	// 重建覆蓋率補強：最後兩個缺口。
+	//
+	// Permissions —— 實測部署上**逐 agent 不同**（有的兩個旗標都開、有的只開
+	// canCreateSkills、有的全關）。先前不受管 ⇒ 重建全部
+	// 拿 server 預設，而預設會隨 paperclip 改版而變。只解出我們管的兩個布林；
+	// GET 回應裡的 builtInMutationPolicy / authorizationPolicy 等不解也不送，
+	// 靠 PATCH /permissions 的 partial 語意保留。
+	Permissions *AgentPermissions `json:"permissions,omitempty"`
+
+	// RuntimeConfig —— heartbeat 排程參數（cooldownSec/intervalSec/wakeOnDemand…）
+	// 與 modelProfiles。**openapi 對這個欄位是錯的**：它只列了 modelProfiles，
+	// 但 實測 PATCH 送整包 heartbeat 回 200 且值有進去。
+	// ⚠️ PATCH 是**整包取代**不是 merge——實測送 {heartbeat:…} 之後 modelProfiles
+	// 整個消失。所以寫入前必須先 GET 現況、只換掉 heartbeat 那一格。
+	RuntimeConfig map[string]any `json:"runtimeConfig,omitempty"`
+
+	// PausedAt —— 暫停狀態的權威來源。**不要用 status**：那是 runtime 值
+	// （idle/running/error 都會出現），拿它當宣告式欄位會與執行狀態打架。
+	PausedAt *string `json:"pausedAt"`
+}
+
+// AgentPermissions 只映射 provider 管的欄位。指標 = 「API 沒回這個 key」，
+// 與「回了 false」必須分得開。
+type AgentPermissions struct {
+	CanCreateAgents *bool `json:"canCreateAgents,omitempty"`
+	CanCreateSkills *bool `json:"canCreateSkills,omitempty"`
 }
 
 // AgentCreateInput is the POST /api/companies/{cid}/agents body.
@@ -44,6 +71,12 @@ type AgentCreateInput struct {
 	DesiredSkills []string       `json:"desiredSkills,omitempty"`
 	AdapterType   string         `json:"adapterType,omitempty"`
 	AdapterConfig map[string]any `json:"adapterConfig,omitempty"`
+
+	// permissions 在 POST 這條路就吃得下（PATCH /api/agents/{id} 反而沒有這個欄位，
+	// 要改既有 agent 得走 PATCH /api/agents/{id}/permissions）。重建走的正是 create，
+	// 所以一次到位、不必事後補一輪。
+	Permissions   *AgentPermissions `json:"permissions,omitempty"`
+	RuntimeConfig map[string]any    `json:"runtimeConfig,omitempty"`
 
 	// InstructionsBundle 只有 create 這條路能用（PATCH 上的同名欄位是 no-op，
 	// 見 InstructionsBundleInput 的說明）。nil 就整個不送，讓 paperclip 自己
@@ -75,12 +108,21 @@ type AgentUpdateInput struct {
 	AdapterType          *string         `json:"adapterType,omitempty"`
 	AdapterConfig        map[string]any  `json:"adapterConfig,omitempty"`
 	ReplaceAdapterConfig *bool           `json:"replaceAdapterConfig,omitempty"`
+	// 整包取代語意（見 Agent.RuntimeConfig）：呼叫端負責先 GET 再疊。
+	RuntimeConfig map[string]any `json:"runtimeConfig,omitempty"`
 }
 
 // managedAdapterConfigKeys are the ONLY adapterConfig keys this provider owns.
 // MergeAdapterConfig overlays strictly these — never paperclipSkillSync,
 // instructions*, or any server-owned/unknown key.
-var managedAdapterConfigKeys = []string{"model", "engine", "chrome", "env"}
+//
+// ⚠️ 這份清單與 provider 的 buildManagedAdapterConfig **必須同步**。少列一個 key，
+// create 會寫進去、update 卻靜默不寫（Merge 只 overlay 清單上的 key）——一個只在
+// 「改了某個 runtime 旗標」時才現形的 bug。2026-07-29 加四個旗標時差點漏掉。
+var managedAdapterConfigKeys = []string{
+	"model", "engine", "chrome", "env",
+	"dangerouslySkipPermissions", "graceSec", "maxTurnsPerRun", "timeoutSec",
+}
 
 // MergeAdapterConfig overlays ONLY the provider-managed keys from `managed`
 // onto a fresh copy of `current`, preserving every other key that paperclip
@@ -135,6 +177,25 @@ func (c *Client) UpdateAgent(ctx context.Context, id string, in AgentUpdateInput
 
 func (c *Client) DeleteAgent(ctx context.Context, id string) error {
 	return c.do(ctx, "DELETE", "/api/agents/"+id, nil, nil)
+}
+
+// UpdateAgentPermissions —— PATCH /api/agents/{id}/permissions。
+// 這是**獨立端點**：PATCH /api/agents/{id} 的 body schema 沒有 permissions，
+// 送過去只會被忽略。partial 語意，所以沒送的 key（trustPreset、authorizationPolicy、
+// builtInMutationPolicy）原樣保留。
+func (c *Client) UpdateAgentPermissions(ctx context.Context, id string, in AgentPermissions) error {
+	return c.do(ctx, "PATCH", "/api/agents/"+id+"/permissions", in, nil)
+}
+
+// PauseAgent / ResumeAgent —— POST /api/agents/{id}/pause｜resume，body 皆為空。
+// 暫停不是 PATCH status 能表達的：status 混著 runtime 值（running/error），
+// 這兩支才是意圖明確的操作。
+func (c *Client) PauseAgent(ctx context.Context, id string) error {
+	return c.do(ctx, "POST", "/api/agents/"+id+"/pause", struct{}{}, nil)
+}
+
+func (c *Client) ResumeAgent(ctx context.Context, id string) error {
+	return c.do(ctx, "POST", "/api/agents/"+id+"/resume", struct{}{}, nil)
 }
 
 type agentSkillsSyncInput struct {

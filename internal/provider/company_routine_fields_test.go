@@ -1,12 +1,12 @@
 // internal/provider/company_routine_fields_test.go
-// Acceptance pins for the fields PCOPS-1 AC#4/#5 added: the 11 company settings
+// Acceptance pins for the fields  AC#4/#5 added: the 11 company settings
 // that PATCH /api/companies/{companyId} supports, and the routine's
 // project/goal/priority/policy wiring.
 //
 // The shared theme is Optional+Computed WITHOUT a schema Default. Each test has a
 // second PlanOnly step: declaring nothing must produce an EMPTY plan even though
 // live has non-null values for every one of these fields. A Default would break
-// exactly that — which is how the 21 live Zhiri resources would have started
+// exactly that — which is how an adopted set of live resources would have started
 // drifting the moment this schema landed.
 package provider
 
@@ -149,7 +149,7 @@ resource "paperclip_routine" "r" {
 				Config:   cfg(""),
 				PlanOnly: true,
 			},
-			{ // 2. 掛上 project + 改 priority/policy —— 這是 Zhiri chief_daily 的形狀
+			{ // 2. 掛上 project + 改 priority/policy —— 實測 routine 的形狀
 				Config: cfg(wired),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("paperclip_routine.r", "priority", "high"),

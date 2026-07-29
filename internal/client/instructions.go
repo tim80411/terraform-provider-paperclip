@@ -8,7 +8,7 @@ import (
 // InstructionsFile is one entry of GET /api/agents/{id}/instructions-bundle .files[].
 //
 // live 探測（2026-07-29）：沒有任何時間戳。這不是漏抓——欄位就這些，
-// 所以「live 與 repo 誰比較新」無法只靠這個 API 回答（見 PCOPS-4）。
+// 所以「live 與 repo 誰比較新」無法只靠這個 API 回答（見 ops repo 的對應 issue）。
 type InstructionsFile struct {
 	Path        string `json:"path"`
 	Size        int64  `json:"size"`

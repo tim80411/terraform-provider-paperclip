@@ -1,5 +1,5 @@
 // internal/provider/secret_writeonly_test.go
-// Acceptance pins for the write-only `value` (PCOPS-2 AC#1–#4, #9).
+// Acceptance pins for the write-only `value` .
 //
 // The point of the whole change is a NEGATIVE property — the secret must not be
 // in terraform.tfstate — so these tests assert on the raw state/plan artifacts,

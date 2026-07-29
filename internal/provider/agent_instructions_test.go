@@ -126,7 +126,7 @@ resource "paperclip_agent" "a" {
 	// ⚠️ adapter = { model = "auto" } 不是裝飾。live 實測（2026-07-29）：把 adapterType
 	// 設成 "cursor" 時，paperclip 會**自動塞** adapterConfig.model = "auto"。config 若不
 	// 宣告 adapter，Read 就會讀回這個 server 自產的 model，refresh plan 永遠非空。
-	// 這是 PCOPS-3 影子公司比對時要預期的差異之一，不是 provider 的 bug。
+	// 這是從零重建做結構比對時要預期的差異之一，不是 provider 的 bug。
 	const twoFiles = `
   adapter_type = "cursor"
   adapter      = { model = "auto" }
