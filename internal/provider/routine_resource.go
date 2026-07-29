@@ -15,11 +15,13 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/tim80411/terraform-provider-paperclip/internal/client"
@@ -32,12 +34,17 @@ type routineResource struct {
 func NewRoutineResource() resource.Resource { return &routineResource{} }
 
 type routineResourceModel struct {
-	ID              types.String `tfsdk:"id"`
-	CompanyID       types.String `tfsdk:"company_id"`
-	Title           types.String `tfsdk:"title"`
-	Description     types.String `tfsdk:"description"`
-	Status          types.String `tfsdk:"status"`
-	AssigneeAgentID types.String `tfsdk:"assignee_agent_id"`
+	ID                types.String `tfsdk:"id"`
+	CompanyID         types.String `tfsdk:"company_id"`
+	Title             types.String `tfsdk:"title"`
+	Description       types.String `tfsdk:"description"`
+	Status            types.String `tfsdk:"status"`
+	AssigneeAgentID   types.String `tfsdk:"assignee_agent_id"`
+	ProjectID         types.String `tfsdk:"project_id"`
+	GoalID            types.String `tfsdk:"goal_id"`
+	Priority          types.String `tfsdk:"priority"`
+	ConcurrencyPolicy types.String `tfsdk:"concurrency_policy"`
+	CatchUpPolicy     types.String `tfsdk:"catch_up_policy"`
 }
 
 func (r *routineResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -76,6 +83,59 @@ func (r *routineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				},
 			},
 			"assignee_agent_id": schema.StringAttribute{Optional: true},
+
+			// PCOPS-1 AC#5：重建需要的三個欄位（+ 順手補的兩個 policy）。
+			// 全部 Optional+Computed+UseStateForUnknown，理由與 company 的新欄位相同：
+			// 給 Default 會把「live 有值但 config 沒宣告」的 routine 拉回預設 ⇒ 假 diff。
+			//
+			// **刻意仍不管**：variables / env / folder_id / parent_issue_id。
+			//   - variables 是一個物件陣列（name/type/label/options/required/defaultValue），
+			//     而 live 上有值的兩條都是 **built-in** routine（reflection_sweep、
+			//     summarizer_refresh）——那是 paperclip 自己定義的表單 schema，
+			//     由 built-in 收編流程帶進來，不該由 tfvars 重寫。納管它等於把上游的
+			//     預設值凍結在我們的 repo 裡，升級 paperclip 時會反過來覆寫掉新版。
+			//   - env 目前 live 全為 null，沒有需求；folder_id/parent_issue_id 是 issue
+			//     組織結構，屬營運資料。
+			// 這三類都靠 partial PATCH 被保留，不會因為不管而遺失。
+			"project_id": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "routine 產生的 issue 要掛進哪個 project（參照 paperclip_project.id）。" +
+					"live 探測：Zhiri 的 chief_daily 掛在 Onboarding project 上；先前不受管，重建會掉。",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"goal_id": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "routine 對應的 goal（參照 paperclip_goal.id）。",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"priority": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   `產生的 issue 優先級："critical" / "high" / "medium"（server 預設）/ "low"。`,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{stringvalidator.OneOf("critical", "high", "medium", "low")},
+			},
+			"concurrency_policy": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Description: `上一輪還在跑時怎麼辦："coalesce_if_active"（built-in 用）/ ` +
+					`"always_enqueue" / "skip_if_active"（Zhiri chief_daily 用）。`,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators: []validator.String{
+					stringvalidator.OneOf("coalesce_if_active", "always_enqueue", "skip_if_active"),
+				},
+			},
+			"catch_up_policy": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   `錯過排程怎麼辦："skip_missed"（live 全部都是）/ "enqueue_missed_with_cap"。`,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators: []validator.String{
+					stringvalidator.OneOf("skip_missed", "enqueue_missed_with_cap"),
+				},
+			},
 		},
 	}
 }
@@ -122,6 +182,11 @@ func routineToModel(companyID string, rt *client.Routine) routineResourceModel {
 	} else {
 		m.AssigneeAgentID = types.StringNull()
 	}
+	m.ProjectID = nullableString(rt.ProjectID)
+	m.GoalID = nullableString(rt.GoalID)
+	m.Priority = optionalString(rt.Priority)
+	m.ConcurrencyPolicy = optionalString(rt.ConcurrencyPolicy)
+	m.CatchUpPolicy = optionalString(rt.CatchUpPolicy)
 	return m
 }
 
@@ -152,7 +217,38 @@ func buildRoutineUpdateInput(plan, state routineResourceModel) client.RoutineUpd
 			in.AssigneeAgentId = quoted
 		}
 	}
+	// project/goal 三態同 assignee。但這兩個是 Optional+Computed（assignee 是純
+	// Optional），所以多一道 IsUnknown 守衛：unknown 代表這輪還沒定案，送出去
+	// 會被 ValueString() 攤成 ""，把有效的連結打斷。
+	if v, ok := nullableRaw(plan.ProjectID, state.ProjectID); ok {
+		in.ProjectID = v
+	}
+	if v, ok := nullableRaw(plan.GoalID, state.GoalID); ok {
+		in.GoalID = v
+	}
+	if v, ok := changedString(plan.Priority, state.Priority); ok {
+		in.Priority = v
+	}
+	if v, ok := changedString(plan.ConcurrencyPolicy, state.ConcurrencyPolicy); ok {
+		in.ConcurrencyPolicy = v
+	}
+	if v, ok := changedString(plan.CatchUpPolicy, state.CatchUpPolicy); ok {
+		in.CatchUpPolicy = v
+	}
 	return in
+}
+
+// nullableRaw renders the three-state JSON for a nullable uuid reference:
+// unchanged/unknown → don't send; null → JSON null (unlink); value → quoted uuid.
+func nullableRaw(plan, state types.String) (json.RawMessage, bool) {
+	if plan.Equal(state) || plan.IsUnknown() {
+		return nil, false
+	}
+	if plan.IsNull() {
+		return json.RawMessage("null"), true
+	}
+	quoted, _ := json.Marshal(plan.ValueString())
+	return quoted, true
 }
 
 func (r *routineResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -170,6 +266,23 @@ func (r *routineResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 	if !plan.AssigneeAgentID.IsNull() && !plan.AssigneeAgentID.IsUnknown() {
 		in.AssigneeAgentId = plan.AssigneeAgentID.ValueString()
+	}
+	// POST /api/companies/{cid}/routines 也吃這五個欄位，所以 create 一次到位，
+	// 不需要像 company 那樣補一輪 PATCH。
+	if v, ok := stringPtr(plan.ProjectID); ok {
+		in.ProjectID = v
+	}
+	if v, ok := stringPtr(plan.GoalID); ok {
+		in.GoalID = v
+	}
+	if v, ok := stringPtr(plan.Priority); ok {
+		in.Priority = *v
+	}
+	if v, ok := stringPtr(plan.ConcurrencyPolicy); ok {
+		in.ConcurrencyPolicy = *v
+	}
+	if v, ok := stringPtr(plan.CatchUpPolicy); ok {
+		in.CatchUpPolicy = *v
 	}
 	got, err := r.client.CreateRoutine(ctx, plan.CompanyID.ValueString(), in)
 	if err != nil {

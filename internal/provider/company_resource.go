@@ -5,16 +5,26 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/tim80411/terraform-provider-paperclip/internal/client"
 )
+
+// brandColorRE mirrors the API's own pattern (^#[0-9a-fA-F]{6}$) so a typo fails
+// at plan time with a useful message instead of a 400 halfway through apply.
+var brandColorRE = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 
 type companyResource struct {
 	client *client.Client
@@ -26,6 +36,18 @@ type companyResourceModel struct {
 	ID          types.String `tfsdk:"id"`
 	Name        types.String `tfsdk:"name"`
 	Description types.String `tfsdk:"description"`
+
+	AttachmentMaxBytes               types.Int64  `tfsdk:"attachment_max_bytes"`
+	DefaultResponsibleUserID         types.String `tfsdk:"default_responsible_user_id"`
+	Status                           types.String `tfsdk:"status"`
+	SpentMonthlyCents                types.Int64  `tfsdk:"spent_monthly_cents"`
+	RequireBoardApprovalForNewAgents types.Bool   `tfsdk:"require_board_approval_for_new_agents"`
+	FeedbackDataSharingEnabled       types.Bool   `tfsdk:"feedback_data_sharing_enabled"`
+	FeedbackDataSharingConsentAt     types.String `tfsdk:"feedback_data_sharing_consent_at"`
+	FeedbackDataSharingConsentByUser types.String `tfsdk:"feedback_data_sharing_consent_by_user_id"`
+	FeedbackDataSharingTermsVersion  types.String `tfsdk:"feedback_data_sharing_terms_version"`
+	BrandColor                       types.String `tfsdk:"brand_color"`
+	LogoAssetID                      types.String `tfsdk:"logo_asset_id"`
 }
 
 func (r *companyResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -53,6 +75,93 @@ func (r *companyResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
+
+			// 以下 11 個是 PATCH /api/companies/{companyId} 支援、但先前沒被 provider
+			// 暴露的欄位（budgetMonthlyCents 不在此——它歸 paperclip_company_budget 管）。
+			//
+			// 全部 Optional+Computed+UseStateForUnknown，不給 schema Default。理由是
+			// FINDINGS §6/§7 的教訓：給了 Default，任何「live 有值但 config 沒宣告」的
+			// 公司都會被拉回預設值 ⇒ 對既有的 21 個 resource 產生假 diff（AC#8 要求 plan
+			// 必須為 0）。Optional+Computed 沒宣告時沿用 state，宣告了才管。
+			//
+			// 代價（明講）：宣告過的欄位再從 config 移除**不會**回到預設，state 會留著
+			// 舊值。要真的還原得手動 PATCH 或 taint。這與 adapter_type 是同一組取捨。
+			"attachment_max_bytes": schema.Int64Attribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "單一附件上限（bytes）。live 預設 10485760（10MiB），API 上限 1073741824（1GiB）。",
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+				Validators:    []validator.Int64{int64validator.Between(1, 1073741824)},
+			},
+			"default_responsible_user_id": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "預設負責人的 user id。live 探測：Zhiri 與外包都指向同一個 board user。",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"status": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   `公司狀態："active" / "paused" / "archived"。`,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{stringvalidator.OneOf("active", "paused", "archived")},
+			},
+			"spent_monthly_cents": schema.Int64Attribute{
+				Optional: true,
+				Computed: true,
+				Description: "本月已花費（cents）。⚠️ 這是**營運資料不是設定**——宣告它等於「每次 apply 都把" +
+					"計量表重設成這個數字」。除非你真的想歸零，否則別宣告；不宣告時只會被讀回 state，不產生 diff。" +
+					"（Tim 的兩間公司都是訂閱制，live 恆為 0。）",
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+				Validators:    []validator.Int64{int64validator.AtLeast(0)},
+			},
+			"require_board_approval_for_new_agents": schema.BoolAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "新 agent 是否需要 board 核准才能啟用。",
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+			},
+			"feedback_data_sharing_enabled": schema.BoolAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "是否同意分享 feedback 資料給 paperclip。",
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+			},
+			"feedback_data_sharing_consent_at": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "同意時間（RFC3339）。live 沒同意時是 null。" +
+					"⚠️ 這三個 consent 欄位由 server 從 feedback_data_sharing_enabled 推導——" +
+					"平常不必宣告，改 enabled 時 plan 會顯示 (known after apply)（見 consentDerived）。",
+				PlanModifiers: []planmodifier.String{consentDerived{}},
+			},
+			"feedback_data_sharing_consent_by_user_id": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "同意者的 user id。",
+				PlanModifiers: []planmodifier.String{consentDerived{}},
+			},
+			"feedback_data_sharing_terms_version": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "同意的條款版本。",
+				PlanModifiers: []planmodifier.String{consentDerived{}},
+			},
+			"brand_color": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   `品牌色，格式必須是 "#rrggbb"（API 用 regex 驗，非法值回 400）。`,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(brandColorRE, `必須是 "#rrggbb" 格式的六位十六進位色碼`),
+				},
+			},
+			"logo_asset_id": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "logo 圖檔的 asset id（uuid）。圖檔本身透過 assets/images 端點上傳，不由 TF 管。",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
 		},
 	}
 }
@@ -76,13 +185,33 @@ func (r *companyResource) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 	in := client.CompanyCreateInput{Name: plan.Name.ValueString()}
-	if !plan.Description.IsNull() {
+	if !plan.Description.IsNull() && !plan.Description.IsUnknown() {
 		in.Description = plan.Description.ValueString()
+	}
+	if v, ok := int64Ptr(plan.AttachmentMaxBytes); ok {
+		in.AttachmentMaxBytes = v
+	}
+	if v, ok := stringPtr(plan.DefaultResponsibleUserID); ok {
+		in.DefaultResponsibleUserID = v
 	}
 	got, err := r.client.CreateCompany(ctx, in)
 	if err != nil {
 		resp.Diagnostics.AddError("Create company failed", err.Error())
 		return
+	}
+
+	// POST 只吃 5 個欄位；其餘 9 個是 PATCH-only，所以宣告了就補一次 PATCH。
+	// 用「空 state 當 prior」的 diff：只有真的被宣告的欄位會進 body。
+	if follow := buildCompanyUpdateInput(plan, companyResourceModel{}); !follow.IsEmpty() {
+		follow.Name, follow.Description = nil, nil // 已在 POST 送過，不重送
+		follow.AttachmentMaxBytes, follow.DefaultResponsibleUserID = nil, nil
+		if !follow.IsEmpty() {
+			got, err = r.client.UpdateCompany(ctx, got.ID, follow)
+			if err != nil {
+				resp.Diagnostics.AddError("Create company failed (PATCH-only 欄位的後續設定)", err.Error())
+				return
+			}
+		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, companyFromAPI(got))...)
 }
@@ -114,6 +243,10 @@ func (r *companyResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	// 只送有變的欄位（指標）→ 保留未管欄位（spec §6.3）
 	in := buildCompanyUpdateInput(plan, state)
+	if in.IsEmpty() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+		return
+	}
 	got, err := r.client.UpdateCompany(ctx, state.ID.ValueString(), in)
 	if err != nil {
 		resp.Diagnostics.AddError("Update company failed", err.Error())
@@ -151,7 +284,98 @@ func buildCompanyUpdateInput(plan, state companyResourceModel) client.CompanyUpd
 		v := plan.Description.ValueString()
 		in.Description = &v
 	}
+
+	// 以下 11 個共用同一組守衛：有變 + 非 null + 非 unknown 才送。
+	// null/unknown 代表「沒宣告」或「這輪還沒定案」，送出去會把 live 覆寫成零值。
+	if v, ok := changedInt64(plan.AttachmentMaxBytes, state.AttachmentMaxBytes); ok {
+		in.AttachmentMaxBytes = v
+	}
+	if v, ok := changedString(plan.DefaultResponsibleUserID, state.DefaultResponsibleUserID); ok {
+		in.DefaultResponsibleUserID = v
+	}
+	if v, ok := changedString(plan.Status, state.Status); ok {
+		in.Status = v
+	}
+	if v, ok := changedInt64(plan.SpentMonthlyCents, state.SpentMonthlyCents); ok {
+		in.SpentMonthlyCents = v
+	}
+	if v, ok := changedBool(plan.RequireBoardApprovalForNewAgents, state.RequireBoardApprovalForNewAgents); ok {
+		in.RequireBoardApprovalForNewAgents = v
+	}
+	if v, ok := changedBool(plan.FeedbackDataSharingEnabled, state.FeedbackDataSharingEnabled); ok {
+		in.FeedbackDataSharingEnabled = v
+	}
+	if v, ok := changedString(plan.FeedbackDataSharingConsentAt, state.FeedbackDataSharingConsentAt); ok {
+		in.FeedbackDataSharingConsentAt = v
+	}
+	if v, ok := changedString(plan.FeedbackDataSharingConsentByUser, state.FeedbackDataSharingConsentByUser); ok {
+		in.FeedbackDataSharingConsentByUser = v
+	}
+	if v, ok := changedString(plan.FeedbackDataSharingTermsVersion, state.FeedbackDataSharingTermsVersion); ok {
+		in.FeedbackDataSharingTermsVersion = v
+	}
+	if v, ok := changedString(plan.BrandColor, state.BrandColor); ok {
+		in.BrandColor = v
+	}
+	if v, ok := changedString(plan.LogoAssetID, state.LogoAssetID); ok {
+		in.LogoAssetID = v
+	}
 	return in
+}
+
+// stringPtr / int64Ptr：把「已宣告的值」轉成可送出的指標；null/unknown 回 ok=false。
+func stringPtr(v types.String) (*string, bool) {
+	if v.IsNull() || v.IsUnknown() {
+		return nil, false
+	}
+	s := v.ValueString()
+	return &s, true
+}
+
+func int64Ptr(v types.Int64) (*int64, bool) {
+	if v.IsNull() || v.IsUnknown() {
+		return nil, false
+	}
+	n := v.ValueInt64()
+	return &n, true
+}
+
+func boolPtr(v types.Bool) (*bool, bool) {
+	if v.IsNull() || v.IsUnknown() {
+		return nil, false
+	}
+	b := v.ValueBool()
+	return &b, true
+}
+
+// changed* 是「有變才送」的三態守衛，對應 spec §6.3。
+func changedString(plan, state types.String) (*string, bool) {
+	if plan.Equal(state) {
+		return nil, false
+	}
+	return stringPtr(plan)
+}
+
+func changedInt64(plan, state types.Int64) (*int64, bool) {
+	if plan.Equal(state) {
+		return nil, false
+	}
+	return int64Ptr(plan)
+}
+
+func changedBool(plan, state types.Bool) (*bool, bool) {
+	if plan.Equal(state) {
+		return nil, false
+	}
+	return boolPtr(plan)
+}
+
+// nullableString maps an API `*string` (JSON null ⇢ nil) onto TF null/value.
+func nullableString(s *string) types.String {
+	if s == nil {
+		return types.StringNull()
+	}
+	return types.StringValue(*s)
 }
 
 func companyFromAPI(c *client.Company) companyResourceModel {
@@ -159,6 +383,18 @@ func companyFromAPI(c *client.Company) companyResourceModel {
 		ID:          types.StringValue(c.ID),
 		Name:        types.StringValue(c.Name),
 		Description: types.StringValue(c.Description),
+
+		AttachmentMaxBytes:               types.Int64Value(c.AttachmentMaxBytes),
+		DefaultResponsibleUserID:         nullableString(c.DefaultResponsibleUserID),
+		Status:                           types.StringValue(c.Status),
+		SpentMonthlyCents:                types.Int64Value(c.SpentMonthlyCents),
+		RequireBoardApprovalForNewAgents: types.BoolValue(c.RequireBoardApprovalForNewAgents),
+		FeedbackDataSharingEnabled:       types.BoolValue(c.FeedbackDataSharingEnabled),
+		FeedbackDataSharingConsentAt:     nullableString(c.FeedbackDataSharingConsentAt),
+		FeedbackDataSharingConsentByUser: nullableString(c.FeedbackDataSharingConsentByUser),
+		FeedbackDataSharingTermsVersion:  nullableString(c.FeedbackDataSharingTermsVersion),
+		BrandColor:                       nullableString(c.BrandColor),
+		LogoAssetID:                      nullableString(c.LogoAssetID),
 	}
 }
 

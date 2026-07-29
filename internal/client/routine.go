@@ -7,8 +7,10 @@
 //   - updateRoutineSchema = createRoutineSchema.partial() → PATCH 是 partial-merge，
 //     provider 只送自己管的欄位（spec §6.3 通則）。
 //   - assigneeAgentId nullable → 三態 RawMessage（同 project.leadAgentId 手法）。
-//   - v1 不管的欄位：priority/concurrencyPolicy/catchUpPolicy/variables/env/
-//     projectId/goalId/folderId/parentIssueId——partial PATCH 保留它們。
+//
+// 2026-07-29（PCOPS-1 AC#5）：projectId/goalId/priority/concurrencyPolicy/catchUpPolicy
+// 補進來了——重建需要它們。仍不管的欄位：variables/env/folderId/parentIssueId
+// （partial PATCH 保留它們）。取捨見 provider 的 routine schema 說明。
 package client
 
 import (
@@ -23,24 +25,49 @@ type Routine struct {
 	Description     string `json:"description,omitempty"`
 	Status          string `json:"status,omitempty"`
 	AssigneeAgentId string `json:"assigneeAgentId,omitempty"`
+
+	// live 探測（2026-07-29）：Zhiri 的 chief_daily 掛著 projectId + goalId，
+	// 三條 routine 的 priority 都是 medium、policies 都有值。這些欄位先前完全不受管，
+	// 從零重建會全部掉光——「每日巡板派單」會變成沒有專案也沒有目標的孤兒 routine。
+	// nullable 的兩個用 *string 才分得出「null」與「空字串」。
+	ProjectID         *string `json:"projectId"`
+	GoalID            *string `json:"goalId"`
+	Priority          string  `json:"priority,omitempty"`
+	ConcurrencyPolicy string  `json:"concurrencyPolicy,omitempty"`
+	CatchUpPolicy     string  `json:"catchUpPolicy,omitempty"`
+
 	// Triggers 只在 GET /api/routines/{id}（detail）出現；trigger resource 的
 	// Read 靠它做 list-then-find（trigger 無單獨 GET 端點）。
 	Triggers []RoutineTrigger `json:"triggers,omitempty"`
 }
 
 type RoutineCreateInput struct {
-	Title           string `json:"title"`
-	Description     string `json:"description,omitempty"`
-	Status          string `json:"status,omitempty"`
-	AssigneeAgentId string `json:"assigneeAgentId,omitempty"`
+	Title             string  `json:"title"`
+	Description       string  `json:"description,omitempty"`
+	Status            string  `json:"status,omitempty"`
+	AssigneeAgentId   string  `json:"assigneeAgentId,omitempty"`
+	ProjectID         *string `json:"projectId,omitempty"`
+	GoalID            *string `json:"goalId,omitempty"`
+	Priority          string  `json:"priority,omitempty"`
+	ConcurrencyPolicy string  `json:"concurrencyPolicy,omitempty"`
+	CatchUpPolicy     string  `json:"catchUpPolicy,omitempty"`
 }
 
 // RoutineUpdateInput：指標/RawMessage + omitempty → nil 不進 body（partial-merge 保留）。
+//
+// ProjectID / GoalID 用 RawMessage 而非 *string：與 AssigneeAgentId 同樣需要三態
+// （不送 / 送 JSON null 解除連結 / 送 uuid 字串）。`*string + omitempty` 只有兩態，
+// 表達不了「把已連結的 project 解掉」。
 type RoutineUpdateInput struct {
-	Title           *string         `json:"title,omitempty"`
-	Description     *string         `json:"description,omitempty"`
-	Status          *string         `json:"status,omitempty"`
-	AssigneeAgentId json.RawMessage `json:"assigneeAgentId,omitempty"`
+	Title             *string         `json:"title,omitempty"`
+	Description       *string         `json:"description,omitempty"`
+	Status            *string         `json:"status,omitempty"`
+	AssigneeAgentId   json.RawMessage `json:"assigneeAgentId,omitempty"`
+	ProjectID         json.RawMessage `json:"projectId,omitempty"`
+	GoalID            json.RawMessage `json:"goalId,omitempty"`
+	Priority          *string         `json:"priority,omitempty"`
+	ConcurrencyPolicy *string         `json:"concurrencyPolicy,omitempty"`
+	CatchUpPolicy     *string         `json:"catchUpPolicy,omitempty"`
 }
 
 func (c *Client) CreateRoutine(ctx context.Context, companyID string, in RoutineCreateInput) (*Routine, error) {

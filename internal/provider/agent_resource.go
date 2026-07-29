@@ -29,9 +29,9 @@ import (
 	"github.com/tim80411/terraform-provider-paperclip/internal/client"
 )
 
-// defaultAdapterType is the only adapterType paperclip uses for these agents
-// (live 探測：CEO + engineers all "claude_local"). It is not a user-facing
-// attribute (not in the task's attr list) — hardcoded here.
+// defaultAdapterType is what an agent gets when `adapter_type` is not declared.
+// live 探測：Zhiri 的 CEO + engineers 都是 "claude_local"，但 Bloom 是 "cursor"
+// —— 所以它不能永遠寫死，只能當「沒宣告時的預設」（見 adapter_type 屬性）。
 const defaultAdapterType = "claude_local"
 
 // adapterAttrTypes / envSecretRefAttrTypes describe the nested `adapter` object
@@ -51,6 +51,14 @@ var adapterAttrTypes = map[string]attr.Type{
 	"env":    types.MapType{ElemType: types.ObjectType{AttrTypes: envSecretRefAttrTypes}},
 }
 
+// instructionsAttrTypes describes the nested `instructions` object: the agent's
+// AGENTS.md (and friends) as a path→content map, so the agent's persona lives in
+// the repo and `terraform apply` plants it.
+var instructionsAttrTypes = map[string]attr.Type{
+	"entry_file": types.StringType,
+	"files":      types.MapType{ElemType: types.StringType},
+}
+
 type agentResource struct {
 	client *client.Client
 }
@@ -67,7 +75,15 @@ type agentResourceModel struct {
 	Capabilities  types.String `tfsdk:"capabilities"`
 	ReportsTo     types.String `tfsdk:"reports_to"`
 	DesiredSkills types.List   `tfsdk:"desired_skills"`
+	AdapterType   types.String `tfsdk:"adapter_type"`
 	Adapter       types.Object `tfsdk:"adapter"`
+	Instructions  types.Object `tfsdk:"instructions"`
+}
+
+// instructionsModel decodes the nested `instructions` object.
+type instructionsModel struct {
+	EntryFile types.String `tfsdk:"entry_file"`
+	Files     types.Map    `tfsdk:"files"`
 }
 
 // adapterModel decodes the nested `adapter` object.
@@ -133,6 +149,39 @@ func (r *agentResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 					"Create/Update 後透過 POST /api/agents/{id}/skills/sync 套用；寫入 " +
 					"adapterConfig.paperclipSkillSync.desiredSkills。skill 必須已存在於 company（未知參照 API 回 422）。",
 			},
+			"adapter_type": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Description: `agent 的 adapter 種類，例如 "claude_local"（預設）或 "cursor"。` +
+					"未宣告時：新建的 agent 取預設 " + defaultAdapterType + "，既有 agent 沿用 live 的值" +
+					"（Optional+Computed + UseStateForUnknown，所以不會對既有設定產生假 diff）。" +
+					"改這個欄位是就地 PATCH，不需要重建（live 實測 cursor→claude_local 可行）。",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"instructions": schema.SingleNestedAttribute{
+				Optional: true,
+				Description: "agent 的指令檔（AGENTS.md 等），path → 內容。宣告之後這個 agent 的人格就由 " +
+					"repo 決定：apply 會把檔案種進 live，agent 在 live 端的改動會在下次 plan 顯示為 drift。" +
+					"**不宣告就完全不管**（Read 會整塊跳過，也不會產生 diff）——既有設定不受影響。" +
+					"移除整個區塊代表「不再管理」，不會刪掉 live 上的檔案。",
+				Attributes: map[string]schema.Attribute{
+					"entry_file": schema.StringAttribute{
+						Optional: true,
+						Computed: true,
+						Description: "被注入 system prompt 的進入點檔名（live 全部是 AGENTS.md）。" +
+							"未指定時由 paperclip 決定，並讀回填入 state。" +
+							"注意：只有 entry 檔進 system prompt，其餘檔案（例如 History.md）不進，" +
+							"改它們不會輪替 warm ACP session。",
+						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+					},
+					"files": schema.MapAttribute{
+						Required:    true,
+						ElementType: types.StringType,
+						Description: "key 是檔案路徑（例如 \"AGENTS.md\"），值是完整內容。" +
+							"搭配 module 的 instructions_dir 慣例時由 fileset()+file() 產生。",
+					},
+				},
+			},
 			"adapter": schema.SingleNestedAttribute{
 				Optional:    true,
 				Description: "adapter 設定。只有這裡列出的 key 由 provider 管理；paperclip 自己維護的 key（skill 同步、指令檔路徑等）在 Update 時會被保留。",
@@ -194,10 +243,22 @@ func (r *agentResource) Create(ctx context.Context, req resource.CreateRequest, 
 		return
 	}
 
+	adapterType := defaultAdapterType
+	if !plan.AdapterType.IsNull() && !plan.AdapterType.IsUnknown() {
+		adapterType = plan.AdapterType.ValueString()
+	}
+
+	bundle, diags := buildInstructionsBundleInput(ctx, plan.Instructions)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	in := client.AgentCreateInput{
-		Name:          plan.Name.ValueString(),
-		AdapterType:   defaultAdapterType,
-		AdapterConfig: managed,
+		Name:               plan.Name.ValueString(),
+		AdapterType:        adapterType,
+		AdapterConfig:      managed,
+		InstructionsBundle: bundle,
 	}
 	if !plan.Role.IsNull() {
 		in.Role = plan.Role.ValueString()
@@ -232,6 +293,17 @@ func (r *agentResource) Create(ctx context.Context, req resource.CreateRequest, 
 	// （沿用 company/secret 骨架：只有 id 是 computed，其餘信任 plan，避免 apply 後不一致）。
 	state := plan
 	state.ID = types.StringValue(got.ID)
+	state.AdapterType = types.StringValue(got.AdapterType)
+
+	// entry_file 是 Computed：沒宣告時由 paperclip 決定，一定要讀回，
+	// 否則 state 留著 unknown → apply 後 "value is unknown" 錯誤。
+	instr, diags := r.resolveInstructions(ctx, got.ID, plan.Instructions)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	state.Instructions = instr
+
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
 
@@ -255,6 +327,19 @@ func (r *agentResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	// instructions 只在「已納管」時才讀回。state 是 null 代表沒宣告這個區塊 ——
+	// 那就整塊跳過：既省掉 1+N 次 API 呼叫，也保證既有的 21 個 resource
+	// 不會因為補了這個 schema 就冒出假 diff（PCOPS-1 AC#8）。
+	if !state.Instructions.IsNull() {
+		instr, d := r.readInstructions(ctx, got.ID)
+		resp.Diagnostics.Append(d...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		model.Instructions = instr
+	}
+
 	resp.Diagnostics.Append(resp.State.Set(ctx, model)...)
 }
 
@@ -308,6 +393,20 @@ func (r *agentResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	// state = plan + 既有 id（沿用骨架：信任 plan，避免 apply 後不一致）。
 	newState := plan
 	newState.ID = state.ID
+
+	if !plan.Instructions.Equal(state.Instructions) {
+		if diags := r.applyInstructions(ctx, state.ID.ValueString(), plan.Instructions, state.Instructions); diags.HasError() {
+			resp.Diagnostics.Append(diags...)
+			return
+		}
+		instr, diags := r.resolveInstructions(ctx, state.ID.ValueString(), plan.Instructions)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		newState.Instructions = instr
+	}
+
 	resp.Diagnostics.Append(resp.State.Set(ctx, newState)...)
 }
 
@@ -438,6 +537,12 @@ func buildAgentUpdateInput(plan, state agentResourceModel) client.AgentUpdateInp
 		v := plan.Capabilities.ValueString()
 		in.Capabilities = &v
 	}
+	// adapter_type 是 Optional+Computed：config 沒宣告時 plan 會沿用 state（UseStateForUnknown），
+	// 兩者相等 → 不送。unknown 代表這輪還沒定案，也不送（下次 plan 會定案）。
+	if !plan.AdapterType.IsUnknown() && !plan.AdapterType.IsNull() && !plan.AdapterType.Equal(state.AdapterType) {
+		v := plan.AdapterType.ValueString()
+		in.AdapterType = &v
+	}
 	// reports_to 三態（見 client.AgentUpdateInput.ReportsTo 說明）：
 	//   未變 → 不送（保留現況）；改成值 → 送 JSON 字串；由值改回 null → 送 JSON null（回到根）。
 	if !plan.ReportsTo.Equal(state.ReportsTo) {
@@ -496,7 +601,173 @@ func buildAdapterConfigPatch(current, planManaged, priorManaged map[string]any) 
 
 func agentUpdateInputEmpty(in client.AgentUpdateInput) bool {
 	return in.Name == nil && in.Role == nil && in.Title == nil && in.Icon == nil &&
-		in.Capabilities == nil && in.ReportsTo == nil && in.AdapterConfig == nil
+		in.Capabilities == nil && in.ReportsTo == nil && in.AdapterConfig == nil &&
+		in.AdapterType == nil
+}
+
+// buildInstructionsBundleInput turns the nested `instructions` object into the
+// create-time `instructionsBundle` body. nil (not an empty struct) when the block
+// is absent, so the field is omitted entirely and paperclip plants its own default.
+func buildInstructionsBundleInput(ctx context.Context, obj types.Object) (*client.InstructionsBundleInput, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if obj.IsNull() || obj.IsUnknown() {
+		return nil, diags
+	}
+	var im instructionsModel
+	diags.Append(obj.As(ctx, &im, basetypes.ObjectAsOptions{})...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	files := map[string]string{}
+	if !im.Files.IsNull() && !im.Files.IsUnknown() {
+		diags.Append(im.Files.ElementsAs(ctx, &files, false)...)
+		if diags.HasError() {
+			return nil, diags
+		}
+	}
+	out := &client.InstructionsBundleInput{Files: files}
+	if !im.EntryFile.IsNull() && !im.EntryFile.IsUnknown() {
+		out.EntryFile = im.EntryFile.ValueString()
+	}
+	return out, diags
+}
+
+// instructionsFilesOf extracts just the path→content map (empty when the block
+// is absent/unknown).
+func instructionsFilesOf(ctx context.Context, obj types.Object) (map[string]string, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	files := map[string]string{}
+	if obj.IsNull() || obj.IsUnknown() {
+		return files, diags
+	}
+	var im instructionsModel
+	diags.Append(obj.As(ctx, &im, basetypes.ObjectAsOptions{})...)
+	if diags.HasError() || im.Files.IsNull() || im.Files.IsUnknown() {
+		return files, diags
+	}
+	diags.Append(im.Files.ElementsAs(ctx, &files, false)...)
+	return files, diags
+}
+
+// applyInstructions reconciles the plan's files onto live.
+//
+// ⚠️ 為什麼是「逐檔 PUT/DELETE」而不是一次 PATCH：`PATCH /api/agents/{id}` 的
+// schema 有 `instructionsBundle` 欄位，但 live 實測它是 **silent no-op**——回 200
+// 而檔案內容原封不動（2026-07-29 scratch agent：送 7 bytes 的新內容，讀回還是舊的
+// 6 bytes）。照 schema 寫會得到一個「apply 成功但什麼都沒發生」的 bug。
+//
+// 刪除範圍刻意限縮在「**prior state 有、plan 沒有**」的檔案：TF 只清理自己種過的東西。
+// live 上多出來的檔案（agent 自己寫的、其他 session 放的）不會被 apply 掃掉。
+// 整個區塊從 config 移除 → plan 為 null → 一個檔都不刪，語意是「不再管理」而非「清空」。
+func (r *agentResource) applyInstructions(ctx context.Context, agentID string, plan, prior types.Object) diag.Diagnostics {
+	var diags diag.Diagnostics
+
+	planFiles, d := instructionsFilesOf(ctx, plan)
+	diags.Append(d...)
+	priorFiles, d := instructionsFilesOf(ctx, prior)
+	diags.Append(d...)
+	if diags.HasError() {
+		return diags
+	}
+
+	for p, content := range planFiles {
+		if old, ok := priorFiles[p]; ok && old == content {
+			continue
+		}
+		if err := r.client.PutInstructionsFile(ctx, agentID, p, content); err != nil {
+			diags.AddError("Write agent instructions file failed", p+": "+err.Error())
+			return diags
+		}
+	}
+
+	if !plan.IsNull() && !plan.IsUnknown() {
+		for p := range priorFiles {
+			if _, still := planFiles[p]; still {
+				continue
+			}
+			if err := r.client.DeleteInstructionsFile(ctx, agentID, p); err != nil && !client.IsGone(err) {
+				diags.AddError("Delete agent instructions file failed", p+": "+err.Error())
+				return diags
+			}
+		}
+	}
+
+	// entry_file 必須在檔案寫完之後才切——目標檔要先存在。
+	var pm instructionsModel
+	if !plan.IsNull() && !plan.IsUnknown() {
+		diags.Append(plan.As(ctx, &pm, basetypes.ObjectAsOptions{})...)
+		if diags.HasError() {
+			return diags
+		}
+		if !pm.EntryFile.IsNull() && !pm.EntryFile.IsUnknown() {
+			if err := r.client.SetInstructionsEntryFile(ctx, agentID, pm.EntryFile.ValueString()); err != nil {
+				diags.AddError("Set instructions entry file failed", err.Error())
+			}
+		}
+	}
+	return diags
+}
+
+// resolveInstructions returns the post-write state object: files come from the
+// plan (state=plan, matching the rest of this resource) but entry_file is read
+// back from live because it is Computed — leaving it unknown would blow up with
+// "value is unknown" after apply.
+func (r *agentResource) resolveInstructions(ctx context.Context, agentID string, plan types.Object) (types.Object, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if plan.IsNull() || plan.IsUnknown() {
+		return types.ObjectNull(instructionsAttrTypes), diags
+	}
+	var im instructionsModel
+	diags.Append(plan.As(ctx, &im, basetypes.ObjectAsOptions{})...)
+	if diags.HasError() {
+		return types.ObjectNull(instructionsAttrTypes), diags
+	}
+	if im.EntryFile.IsNull() || im.EntryFile.IsUnknown() {
+		bundle, err := r.client.GetInstructionsBundle(ctx, agentID)
+		if err != nil {
+			diags.AddError("Read instructions bundle failed", err.Error())
+			return types.ObjectNull(instructionsAttrTypes), diags
+		}
+		im.EntryFile = optionalString(bundle.EntryFile)
+	}
+	obj, d := types.ObjectValue(instructionsAttrTypes, map[string]attr.Value{
+		"entry_file": im.EntryFile,
+		"files":      im.Files,
+	})
+	diags.Append(d...)
+	return obj, diags
+}
+
+// readInstructions rebuilds the whole block from live: bundle metadata + one GET
+// per file for the contents. Virtual files are skipped — they are synthesised by
+// paperclip, not stored, so TF can neither own nor write them.
+func (r *agentResource) readInstructions(ctx context.Context, agentID string) (types.Object, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	bundle, err := r.client.GetInstructionsBundle(ctx, agentID)
+	if err != nil {
+		diags.AddError("Read instructions bundle failed", err.Error())
+		return types.ObjectNull(instructionsAttrTypes), diags
+	}
+	fileAttrs := map[string]attr.Value{}
+	for _, f := range bundle.Files {
+		if f.Virtual {
+			continue
+		}
+		content, err := r.client.GetInstructionsFile(ctx, agentID, f.Path)
+		if err != nil {
+			diags.AddError("Read instructions file failed", f.Path+": "+err.Error())
+			return types.ObjectNull(instructionsAttrTypes), diags
+		}
+		fileAttrs[f.Path] = types.StringValue(content)
+	}
+	filesMap, d := types.MapValue(types.StringType, fileAttrs)
+	diags.Append(d...)
+	obj, d := types.ObjectValue(instructionsAttrTypes, map[string]attr.Value{
+		"entry_file": optionalString(bundle.EntryFile),
+		"files":      filesMap,
+	})
+	diags.Append(d...)
+	return obj, diags
 }
 
 // agentFromAPI maps a GET response onto resource state (Read + Import). It
@@ -515,6 +786,14 @@ func agentFromAPI(ctx context.Context, got *client.Agent, base agentResourceMode
 	}
 	m.Capabilities = optionalString(got.Capabilities)
 	m.ReportsTo = optionalString(got.ReportsTo)
+	m.AdapterType = optionalString(got.AdapterType)
+
+	// instructions 預設沿用 base：Read 只在「已納管」時才覆寫它（見 Read）。
+	// 這裡不能留零值 types.Object{} —— 那是無型別的 object，Set 會炸。
+	m.Instructions = base.Instructions
+	if m.Instructions.IsNull() {
+		m.Instructions = types.ObjectNull(instructionsAttrTypes)
+	}
 
 	adapterObj, d := adapterFromConfig(got.AdapterConfig)
 	diags.Append(d...)

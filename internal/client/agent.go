@@ -44,6 +44,11 @@ type AgentCreateInput struct {
 	DesiredSkills []string       `json:"desiredSkills,omitempty"`
 	AdapterType   string         `json:"adapterType,omitempty"`
 	AdapterConfig map[string]any `json:"adapterConfig,omitempty"`
+
+	// InstructionsBundle 只有 create 這條路能用（PATCH 上的同名欄位是 no-op，
+	// 見 InstructionsBundleInput 的說明）。nil 就整個不送，讓 paperclip 自己
+	// 種預設的 AGENTS.md。
+	InstructionsBundle *InstructionsBundleInput `json:"instructionsBundle,omitempty"`
 }
 
 // AgentUpdateInput 指標 + omitempty：nil 欄位不進 JSON body → API partial-merge 保留
@@ -67,6 +72,7 @@ type AgentUpdateInput struct {
 	Icon                 *string         `json:"icon,omitempty"`
 	Capabilities         *string         `json:"capabilities,omitempty"`
 	ReportsTo            json.RawMessage `json:"reportsTo,omitempty"`
+	AdapterType          *string         `json:"adapterType,omitempty"`
 	AdapterConfig        map[string]any  `json:"adapterConfig,omitempty"`
 	ReplaceAdapterConfig *bool           `json:"replaceAdapterConfig,omitempty"`
 }

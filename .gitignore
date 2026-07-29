@@ -5,3 +5,4 @@ terraform-provider-paperclip
 
 # 本地 issue tracker（不公開）
 issues/
+.claude/
