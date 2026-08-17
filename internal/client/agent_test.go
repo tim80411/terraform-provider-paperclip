@@ -302,6 +302,11 @@ func TestSyncAgentSkills_PostsDesiredSkills(t *testing.T) {
 	if !ok || len(ds) != 1 || ds[0] != "paperclipai/paperclip/paperclip-board" {
 		t.Errorf("body.desiredSkills = %+v", gotBody["desiredSkills"])
 	}
+	// 上游 #10978 起 mode 是必填，缺了整條 route 回 422（見 agent.go 的註解）。
+	// provider 是宣告式的 ⇒ 只有 replace 的語意對得上 desired_skills。
+	if gotBody["mode"] != "replace" {
+		t.Errorf("body.mode = %v, want replace", gotBody["mode"])
+	}
 }
 
 func TestSyncAgentSkills_EmptyListSendsEmptyArray(t *testing.T) {
@@ -321,6 +326,10 @@ func TestSyncAgentSkills_EmptyListSendsEmptyArray(t *testing.T) {
 	}
 	if string(raw["desiredSkills"]) != "[]" {
 		t.Errorf("desiredSkills = %s, want []", string(raw["desiredSkills"]))
+	}
+	// 清空也走同一條 route，一樣被 mode middleware 擋。
+	if string(raw["mode"]) != `"replace"` {
+		t.Errorf("mode = %s, want \"replace\"", string(raw["mode"]))
 	}
 }
 

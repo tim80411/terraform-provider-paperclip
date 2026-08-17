@@ -201,6 +201,21 @@ func (c *Client) ResumeAgent(ctx context.Context, id string) error {
 type agentSkillsSyncInput struct {
 	// 一定要初始化成 []string{}（非 nil），否則空清單會序列化成 null 而非 []。
 	DesiredSkills []string `json:"desiredSkills"`
+
+	// mode 是**必填**，上游 #10978（feat(skills): require explicit merge modes）加的。
+	// route 前面掛了 requireAgentSkillAssignmentMode middleware，body 沒有
+	// mode ∈ {add, remove, replace} 就直接 422，連 validate() 都到不了：
+	//
+	//   Skill sync requires mode: "add", "remove", or "replace".
+	//   Use "replace" only to overwrite the complete desired skill set.
+	//
+	// provider 是宣告式的：tfvars 的 desired_skills 就是完整的期望集合，
+	// 拿掉一項必須真的移除 ⇒ 只有 "replace" 是對的語意。"add" 會讓移除變成 no-op，
+	// terraform 會陷入「plan 有 diff、apply 沒效果、下次 plan 還有 diff」的迴圈。
+	//
+	// 對**尚未升級**的 paperclip（本欄位加上時 live 是上游 c54936e2e + 六顆 patch）
+	// 這是個被忽略的多餘欄位，不影響行為——所以可以在升級前先送，不必兩邊同步切換。
+	Mode string `json:"mode"`
 }
 
 // SyncAgentSkills sets an agent's desired skills via POST /api/agents/{id}/skills/sync.
@@ -210,5 +225,6 @@ func (c *Client) SyncAgentSkills(ctx context.Context, id string, skills []string
 	if skills == nil {
 		skills = []string{}
 	}
-	return c.do(ctx, "POST", "/api/agents/"+id+"/skills/sync", agentSkillsSyncInput{DesiredSkills: skills}, nil)
+	return c.do(ctx, "POST", "/api/agents/"+id+"/skills/sync",
+		agentSkillsSyncInput{DesiredSkills: skills, Mode: "replace"}, nil)
 }
