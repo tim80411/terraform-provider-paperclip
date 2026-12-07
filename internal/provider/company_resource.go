@@ -5,8 +5,10 @@ package provider
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/float64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -37,17 +39,17 @@ type companyResourceModel struct {
 	Name        types.String `tfsdk:"name"`
 	Description types.String `tfsdk:"description"`
 
-	AttachmentMaxBytes               types.Int64  `tfsdk:"attachment_max_bytes"`
-	DefaultResponsibleUserID         types.String `tfsdk:"default_responsible_user_id"`
-	Status                           types.String `tfsdk:"status"`
-	SpentMonthlyCents                types.Int64  `tfsdk:"spent_monthly_cents"`
-	RequireBoardApprovalForNewAgents types.Bool   `tfsdk:"require_board_approval_for_new_agents"`
-	FeedbackDataSharingEnabled       types.Bool   `tfsdk:"feedback_data_sharing_enabled"`
-	FeedbackDataSharingConsentAt     types.String `tfsdk:"feedback_data_sharing_consent_at"`
-	FeedbackDataSharingConsentByUser types.String `tfsdk:"feedback_data_sharing_consent_by_user_id"`
-	FeedbackDataSharingTermsVersion  types.String `tfsdk:"feedback_data_sharing_terms_version"`
-	BrandColor                       types.String `tfsdk:"brand_color"`
-	LogoAssetID                      types.String `tfsdk:"logo_asset_id"`
+	AttachmentMaxBytes               types.Int64   `tfsdk:"attachment_max_bytes"`
+	DefaultResponsibleUserID         types.String  `tfsdk:"default_responsible_user_id"`
+	Status                           types.String  `tfsdk:"status"`
+	SpentMonthlyCents                types.Float64 `tfsdk:"spent_monthly_cents"`
+	RequireBoardApprovalForNewAgents types.Bool    `tfsdk:"require_board_approval_for_new_agents"`
+	FeedbackDataSharingEnabled       types.Bool    `tfsdk:"feedback_data_sharing_enabled"`
+	FeedbackDataSharingConsentAt     types.String  `tfsdk:"feedback_data_sharing_consent_at"`
+	FeedbackDataSharingConsentByUser types.String  `tfsdk:"feedback_data_sharing_consent_by_user_id"`
+	FeedbackDataSharingTermsVersion  types.String  `tfsdk:"feedback_data_sharing_terms_version"`
+	BrandColor                       types.String  `tfsdk:"brand_color"`
+	LogoAssetID                      types.String  `tfsdk:"logo_asset_id"`
 }
 
 func (r *companyResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -106,14 +108,27 @@ func (r *companyResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:    []validator.String{stringvalidator.OneOf("active", "paused", "archived")},
 			},
-			"spent_monthly_cents": schema.Int64Attribute{
+			// Float64 而非 Int64：server 讀回是 double precision 的現算值（本月 cost_events
+			// 加總），有 agent 走 API 金鑰計費就會出現小數 cents（2026-12-07 live 讀回 34.91987）。
+			// Int64 與 Float64 在協定層同為 tftypes.Number ⇒ 既有 state 的 0 直接沿用，
+			// 不需要 state upgrader。
+			//
+			// 刻意**沒有** UseStateForUnknown（例外已登記在 id_planmodifier_internal_test.go）：
+			// 這個數字每跑一次計費 run 就漲。若 plan 用 UseStateForUnknown 把它釘成 state 值，
+			// 公司資源因別的欄位被 update 時，plan 與 apply 之間花費一漲，apply 讀回的值
+			// 就和 plan 對不上 ⇒ "Provider produced inconsistent result after apply"。
+			// 不加 modifier 時：資源沒有變更 ⇒ framework 直接沿用 refresh 讀到的值（無 diff）；
+			// 資源有變更 ⇒ 這欄是 (known after apply)，apply 回填 server 讀回的真值。
+			// unknown 不會被當成「有變更」送出（changedWholeCents 擋掉）。
+			"spent_monthly_cents": schema.Float64Attribute{
 				Optional: true,
 				Computed: true,
-				Description: "本月已花費（cents）。⚠️ 這是**營運資料不是設定**——宣告它等於「每次 apply 都把" +
-					"計量表重設成這個數字」。除非你真的想歸零，否則別宣告；不宣告時只會被讀回 state，不產生 diff。" +
-					"（Tim 的兩間公司都是訂閱制，live 恆為 0。）",
-				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
-				Validators:    []validator.Int64{int64validator.AtLeast(0)},
+				Description: "本月（UTC）已花費（cents，可能有小數）。⚠️ 這是**營運資料不是設定**：server 每次讀取都用" +
+					"本月 cost_events 現算，走 API 金鑰計費的 agent 每跑一次就會讓它增加。不宣告時只會被讀回 state，" +
+					"不產生 diff；公司資源因其他欄位更新時，這欄在 plan 會顯示 (known after apply)。" +
+					"宣告它會在 apply 時 PATCH 這個數字（server 只收非負整數），但 server 讀回時一律以現算值覆蓋，" +
+					"所以宣告值與現算值不同時會一直有 diff，apply 也會報 inconsistent result。除非你確定要這樣做，否則別宣告。",
+				Validators: []validator.Float64{float64validator.AtLeast(0), float64WholeNumber{}},
 			},
 			"require_board_approval_for_new_agents": schema.BoolAttribute{
 				Optional:      true,
@@ -244,6 +259,12 @@ func (r *companyResource) Update(ctx context.Context, req resource.UpdateRequest
 	// 只送有變的欄位（指標）→ 保留未管欄位（spec §6.3）
 	in := buildCompanyUpdateInput(plan, state)
 	if in.IsEmpty() {
+		// 沒打 API 就直接把 plan 當結果，但 state 不能含 unknown。
+		// spent_monthly_cents 沒有 UseStateForUnknown，資源有任何變更時 plan 裡它就是 unknown；
+		// 這條路徑沒有 server 回應可回填，用 prior state（上次 refresh 讀到的值）補上。
+		if plan.SpentMonthlyCents.IsUnknown() {
+			plan.SpentMonthlyCents = state.SpentMonthlyCents
+		}
 		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 		return
 	}
@@ -296,7 +317,7 @@ func buildCompanyUpdateInput(plan, state companyResourceModel) client.CompanyUpd
 	if v, ok := changedString(plan.Status, state.Status); ok {
 		in.Status = v
 	}
-	if v, ok := changedInt64(plan.SpentMonthlyCents, state.SpentMonthlyCents); ok {
+	if v, ok := changedWholeCents(plan.SpentMonthlyCents, state.SpentMonthlyCents); ok {
 		in.SpentMonthlyCents = v
 	}
 	if v, ok := changedBool(plan.RequireBoardApprovalForNewAgents, state.RequireBoardApprovalForNewAgents); ok {
@@ -370,6 +391,50 @@ func changedBool(plan, state types.Bool) (*bool, bool) {
 	return boolPtr(plan)
 }
 
+// changedWholeCents 是 spent_monthly_cents 專用的 changed* 守衛：TF 端是 Float64
+// （server 讀回是 double），PATCH 卻只收非負整數，所以送出前轉成 int64。
+// 三態守衛照舊：沒變、null（沒宣告）、unknown（資源有變更時這欄的 plan 值）一律不送。
+// 會走到轉換的值都來自 config，已由 float64WholeNumber 擋掉小數；
+// 這裡再檢查一次，萬一漏網就不送，而不是靜默截斷成另一個數字。
+func changedWholeCents(plan, state types.Float64) (*int64, bool) {
+	if plan.Equal(state) || plan.IsNull() || plan.IsUnknown() {
+		return nil, false
+	}
+	f := plan.ValueFloat64()
+	if f != math.Trunc(f) || f < 0 || f >= math.MaxInt64 {
+		return nil, false
+	}
+	n := int64(f)
+	return &n, true
+}
+
+// float64WholeNumber 要求 config 宣告的值是整數：server 的 updateCompanySchema 對
+// spentMonthlyCents 驗 z.number().int()，送 12.5 會在 apply 半途回 400。
+// 讀回的值可以有小數（那是 server 現算的），只有「寫入」要整數。
+type float64WholeNumber struct{}
+
+func (float64WholeNumber) Description(_ context.Context) string {
+	return "value must be a whole number (the server's PATCH only accepts integer cents)"
+}
+
+func (v float64WholeNumber) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (float64WholeNumber) ValidateFloat64(_ context.Context, req validator.Float64Request, resp *validator.Float64Response) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	f := req.ConfigValue.ValueFloat64()
+	if f != math.Trunc(f) {
+		resp.Diagnostics.AddAttributeError(req.Path, "spent_monthly_cents 必須是整數",
+			fmt.Sprintf("宣告值 %v 有小數。server 的 PATCH 只接受非負整數 cents（z.number().int().nonnegative()）；"+
+				"讀回的值可以有小數，但寫入不行。", f))
+	}
+}
+
+var _ validator.Float64 = float64WholeNumber{}
+
 // nullableString maps an API `*string` (JSON null ⇢ nil) onto TF null/value.
 func nullableString(s *string) types.String {
 	if s == nil {
@@ -387,7 +452,7 @@ func companyFromAPI(c *client.Company) companyResourceModel {
 		AttachmentMaxBytes:               types.Int64Value(c.AttachmentMaxBytes),
 		DefaultResponsibleUserID:         nullableString(c.DefaultResponsibleUserID),
 		Status:                           types.StringValue(c.Status),
-		SpentMonthlyCents:                types.Int64Value(c.SpentMonthlyCents),
+		SpentMonthlyCents:                types.Float64Value(c.SpentMonthlyCents),
 		RequireBoardApprovalForNewAgents: types.BoolValue(c.RequireBoardApprovalForNewAgents),
 		FeedbackDataSharingEnabled:       types.BoolValue(c.FeedbackDataSharingEnabled),
 		FeedbackDataSharingConsentAt:     nullableString(c.FeedbackDataSharingConsentAt),

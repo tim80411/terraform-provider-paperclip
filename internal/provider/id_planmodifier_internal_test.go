@@ -45,6 +45,15 @@ var computedWithoutUseStateForUnknown = map[string]string{
 	"paperclip_project.workspace":   "實測不會變 unknown；且帶 RequiresReplace，補 usfu 會改變『移除宣告』的語意",
 	"paperclip_project.source_type": "workspace 巢狀物件內的 module 固定值，隨 workspace 一起處理",
 	"paperclip_project.is_primary":  "同上",
+
+	// 會自己變動的營運數字（2026-12-07）。server 每次讀取都用本月 cost_events 現算，
+	// 走 API 金鑰計費的 agent 每跑一次就漲。加了 UseStateForUnknown，公司資源因別的欄位
+	// update 時 plan 會把它釘成舊值，apply 讀回新值 ⇒ "inconsistent result after apply"。
+	// 這裡的 unknown 不可利用：changedWholeCents 對 unknown 回 ok=false（不送 PATCH），
+	// 也沒有 RequiresReplace；Update 的 IsEmpty 路徑會用 prior state 補掉 unknown。
+	// 兩者由 company_resource_internal_test.go 的 TestBuildCompanyUpdateInput_SpentUnknownNotSent
+	// 與 TestCompanySchema_SpentMonthlyCentsHasNoUseStateForUnknown 釘住。
+	"paperclip_company.spent_monthly_cents": "server 現算、隨時變動；釘成 state 值會讓 apply 報 inconsistent result。unknown 不會被送出",
 }
 
 func TestComputedAttributesUseStateForUnknown(t *testing.T) {
