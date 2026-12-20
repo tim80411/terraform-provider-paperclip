@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -143,3 +144,49 @@ func TestArchiveRoutine_PatchesStatusArchived(t *testing.T) {
 		t.Errorf("archive body must contain only status, got %v", gotBody)
 	}
 }
+
+// PCOPS-93：responsibleUserId 讀得回來；built-in 的 "built-in-bundles" 原樣保留；null → nil。
+func TestGetRoutine_ParsesResponsibleUserID(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		want          *string
+	}{
+		{"user", `{"id":"rt1","title":"t","responsibleUserId":"ic1Mm"}`, strp("ic1Mm")},
+		{"built-in", `{"id":"rt1","title":"t","responsibleUserId":"built-in-bundles"}`, strp("built-in-bundles")},
+		{"null", `{"id":"rt1","title":"t","responsibleUserId":null}`, nil},
+		{"absent", `{"id":"rt1","title":"t"}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.payload))
+			}))
+			defer srv.Close()
+			out, err := New(srv.URL, "tok").GetRoutine(context.Background(), "rt1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := out.ResponsibleUserID
+			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+				t.Errorf("ResponsibleUserID = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// PATCH 只在有設時送 responsibleUserId；CreateRoutine 的 body 永遠不帶（API 不收）。
+func TestRoutineInputs_ResponsibleUserIDEncoding(t *testing.T) {
+	b, _ := json.Marshal(RoutineUpdateInput{})
+	if string(b) != `{}` {
+		t.Errorf("empty update = %s, want {}", b)
+	}
+	b, _ = json.Marshal(RoutineUpdateInput{ResponsibleUserID: strp("aKR1Ac")})
+	if string(b) != `{"responsibleUserId":"aKR1Ac"}` {
+		t.Errorf("update = %s", b)
+	}
+	b, _ = json.Marshal(RoutineCreateInput{Title: "t"})
+	if strings.Contains(string(b), "responsibleUserId") {
+		t.Errorf("create body must not carry responsibleUserId: %s", b)
+	}
+}
+
+func strp(s string) *string { return &s }

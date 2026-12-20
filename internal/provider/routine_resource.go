@@ -51,6 +51,7 @@ type routineResourceModel struct {
 	ConcurrencyPolicy types.String `tfsdk:"concurrency_policy"`
 	CatchUpPolicy     types.String `tfsdk:"catch_up_policy"`
 	Variables         types.List   `tfsdk:"variables"`
+	ResponsibleUserID types.String `tfsdk:"responsible_user_id"`
 }
 
 // routineVariableModel — description 樣板 {{name}} 的表單 schema。
@@ -280,6 +281,25 @@ func (r *routineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				},
 			},
 
+			// 負責人（PCOPS-93）：這條 routine 觸發出來的工單、run、子單算在誰名下。
+			// 公開觸發（webhook）一律取 routine 的負責人，呼叫端不能指定，所以「誰喊收到
+			// 就掛誰名下」只能靠「每人一條 routine、負責人設成本人」做到。
+			//
+			// Optional+Computed+UseStateForUnknown，理由同上面四個欄位：不宣告 = 沿用
+			// live，不產生 diff（built-in routine 的值是 "built-in-bundles"，原樣讀回）。
+			// API 限制（Create／Update 的實作照這三條走）：
+			//   - POST 不收這個欄位，負責人一律是呼叫者 ⇒ Create 先 POST、有設值再 PATCH。
+			//   - PATCH 只收非空字串，沒有「清空」 ⇒ 從 config 拿掉只是不再管理，不會送 null。
+			//   - 只有 board（人）能改，且對象必須是該公司的 active 成員，否則 422。
+			"responsible_user_id": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "routine 觸發出來的工單與 run 掛在誰名下（user id）。" +
+					"不宣告 = 沿用 live。建立時 API 一律先設成呼叫者，provider 再補一次 PATCH。",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{stringvalidator.LengthAtLeast(1)},
+			},
+
 			// description 樣板 {{name}} 的表單 schema。
 			//
 			// 上面那段「刻意仍不管 variables」的理由（別把上游 built-in 的預設值凍進
@@ -382,6 +402,7 @@ func routineToModel(ctx context.Context, companyID string, rt *client.Routine) (
 	m.Priority = optionalString(rt.Priority)
 	m.ConcurrencyPolicy = optionalString(rt.ConcurrencyPolicy)
 	m.CatchUpPolicy = optionalString(rt.CatchUpPolicy)
+	m.ResponsibleUserID = nullableString(rt.ResponsibleUserID)
 	vars, diags := routineVariablesToList(ctx, rt.Variables)
 	m.Variables = vars
 	return m, diags
@@ -432,7 +453,26 @@ func buildRoutineUpdateInput(plan, state routineResourceModel) client.RoutineUpd
 	if v, ok := changedString(plan.CatchUpPolicy, state.CatchUpPolicy); ok {
 		in.CatchUpPolicy = v
 	}
+	// changedString 已經擋掉 unknown 與 null（stringPtr）：null 不能送（API 不收），
+	// unknown 送出去會被攤成 ""（API 422）。
+	if v, ok := changedString(plan.ResponsibleUserID, state.ResponsibleUserID); ok {
+		in.ResponsibleUserID = v
+	}
 	return in
+}
+
+// responsibleUserPatch：Create 在 POST 之後要不要補一次 PATCH。
+// POST 不收 responsibleUserId（負責人一律是呼叫者），所以只要 config 指定的值跟
+// POST 回來的不一樣就得補；一樣（例如指定的就是呼叫者本人）就省掉這次寫入。
+func responsibleUserPatch(planned types.String, created *client.Routine) (*string, bool) {
+	want, ok := stringPtr(planned)
+	if !ok {
+		return nil, false
+	}
+	if created.ResponsibleUserID != nil && *created.ResponsibleUserID == *want {
+		return nil, false
+	}
+	return want, true
 }
 
 // nullableRaw renders the three-state JSON for a nullable uuid reference:
@@ -494,7 +534,29 @@ func (r *routineResource) Create(ctx context.Context, req resource.CreateRequest
 		resp.Diagnostics.AddError("Create routine failed", err.Error())
 		return
 	}
+	// 先把建好的 routine 寫進 state，再補負責人的 PATCH：PATCH 失敗時（例如對象不是
+	// active 成員 ⇒ 422）routine 已經存在，不寫 state 就會變成 TF 不認得的孤兒。
+	// 寫了 state 又回報錯誤，Terraform 會把它標成 tainted，下次 apply 重建。
 	m, d := routineToModel(ctx, plan.CompanyID.ValueString(), got)
+	resp.Diagnostics.Append(d...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	want, needPatch := responsibleUserPatch(plan.ResponsibleUserID, got)
+	if !needPatch {
+		return
+	}
+	patched, err := r.client.UpdateRoutine(ctx, got.ID, client.RoutineUpdateInput{ResponsibleUserID: want})
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"Set routine responsible user failed",
+			fmt.Sprintf("routine %s was created (responsible user = API caller) but PATCH responsibleUserId=%s failed: %s",
+				got.ID, *want, err.Error()),
+		)
+		return
+	}
+	m, d = routineToModel(ctx, plan.CompanyID.ValueString(), patched)
 	resp.Diagnostics.Append(d...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }

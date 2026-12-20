@@ -42,6 +42,12 @@ type Routine struct {
 	// ⇒ **不管 variables 就等於重建不出任何帶樣板變數的 routine**（實測）。
 	Variables []RoutineVariable `json:"variables,omitempty"`
 
+	// ResponsibleUserID：這條 routine 觸發出來的工單、run、子單算在誰名下（PCOPS-93）。
+	// 公開觸發（webhook）一律取這個值，呼叫端不能指定（routines.ts:1794-1814）。
+	// built-in routine 的值是 "built-in-bundles"（不是真的 user id），所以照原樣讀回、
+	// 不做格式驗證。*string：API 可能回 null，要分得出「null」與「空字串」。
+	ResponsibleUserID *string `json:"responsibleUserId"`
+
 	// Triggers 只在 GET /api/routines/{id}（detail）出現；trigger resource 的
 	// Read 靠它做 list-then-find（trigger 無單獨 GET 端點）。
 	Triggers []RoutineTrigger `json:"triggers,omitempty"`
@@ -61,6 +67,9 @@ type RoutineVariable struct {
 	Options      []string        `json:"options,omitempty"`
 }
 
+// RoutineCreateInput 刻意**沒有** responsibleUserId：createRoutineSchema 沒有這個欄位
+// （zod 非 strict，送了也會被靜默丟掉），負責人一律是呼叫者本人。要指定別人得先 POST
+// 再 PATCH——provider 的 Create 就是這樣做的（PCOPS-93 runner-lab 實測）。
 type RoutineCreateInput struct {
 	Title             string            `json:"title"`
 	Description       string            `json:"description,omitempty"`
@@ -92,6 +101,10 @@ type RoutineUpdateInput struct {
 	// RawMessage 而非 []RoutineVariable：需要「不送」與「送空陣列（清空全部變數）」
 	// 兩種語意，slice + omitempty 表達不了後者。
 	Variables json.RawMessage `json:"variables,omitempty"`
+	// ResponsibleUserID 只有兩態（不送／送 user id）：API 的 updateRoutineSchema 是
+	// `z.string().trim().min(1).optional()`，不收 null 也不收空字串，所以沒有「清空」。
+	// 只有 board（人）能改，且對象必須是該公司的 active 成員，否則 422。
+	ResponsibleUserID *string `json:"responsibleUserId,omitempty"`
 }
 
 func (c *Client) CreateRoutine(ctx context.Context, companyID string, in RoutineCreateInput) (*Routine, error) {
